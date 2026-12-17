@@ -1,3 +1,8 @@
+# SDK 与服务端 PCM 契约共用的默认音频参数。
+ASR_SAMPLE_RATE = 16000
+ASR_CHANNELS = 1
+ASR_FRAME_DURATION_MS = 20
+
 # 设备注册 API URL
 REGISTER_URL = "https://log.snssdk.com/service/2/device_register/"
 

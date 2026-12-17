@@ -6,7 +6,15 @@ import time
 from typing import Optional, Union
 from pydantic import BaseModel
 
-from .constants import WEBSOCKET_URL, USER_AGENT, AID
+
+from .constants import (
+    AID,
+    ASR_CHANNELS,
+    ASR_FRAME_DURATION_MS,
+    ASR_SAMPLE_RATE,
+    USER_AGENT,
+    WEBSOCKET_URL,
+)
 from .device import DeviceCredentials, register_device, get_asr_token
 from .sami import get_sami_token
 
@@ -91,10 +99,9 @@ class ASRConfig:
 
     # 这些都是客户端给的默认值，挺通用的。其实我也没尝试过改了服务器会不会认
     # 音频配置
-    sample_rate: int = 16000
-    channels: int = 1
-    frame_duration_ms: int = 20
-
+    sample_rate: int = ASR_SAMPLE_RATE
+    channels: int = ASR_CHANNELS
+    frame_duration_ms: int = ASR_FRAME_DURATION_MS
     # 会话配置
     enable_punctuation: bool = True
     enable_speech_rejection: bool = False
