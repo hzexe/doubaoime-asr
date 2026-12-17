@@ -116,6 +116,10 @@ class ASRConfig:
     connect_timeout: float = 10.0
     recv_timeout: float = 10.0
 
+    # 上游偶发瞬时错误（例如网关返回 service discovery failure）的整段重试
+    max_attempts: int = 3
+    retry_backoff: float = 0.5
+
     # 内部状态
     _credentials: Optional[DeviceCredentials] = field(default=None, repr=None)
     _initialized: bool = field(default=False, repr=False)

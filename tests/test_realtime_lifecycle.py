@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -283,7 +284,7 @@ class BlockingResponseWebSocket(FakeResponseWebSocket):
 
 
 @pytest.mark.asyncio
-async def test_missing_task_finished_ack_is_reported_as_error():
+async def test_missing_task_finished_ack_does_not_discard_successful_session():
     client = DoubaoASR(
         ASRConfig(token="test-token", device_id="test-device", recv_timeout=0.01)
     )
@@ -295,10 +296,200 @@ async def test_missing_task_finished_ack_is_reported_as_error():
 
     assert len(ws.messages) == 1
     assert AsrRequest.FromString(ws.messages[0]).method_name == "FinishTask"
+    terminal = await queue.get()
+    assert terminal.type == asr_module.ResponseType.SESSION_FINISHED
+    assert await queue.get() is None
+    assert state.finish_task_sent
+    assert not state.finish_task_acknowledged
+
+
+def encode_result_response(result_json, message_type=""):
+    response = AsrResponse()
+    response.message_type = message_type
+    response.result_json = json.dumps(result_json)
+    return response.SerializeToString()
+
+
+def test_parse_response_prefers_primary_result_text():
+    raw = encode_result_response({
+        "results": [
+            {"text": "你好，世界。", "is_interim": False, "is_vad_finished": True},
+            {"text": "你好世界", "is_interim": False, "extra": {"nonstream_result": True}},
+        ]
+    })
+
+    parsed = asr_module._parse_response(raw)
+
+    assert parsed.type == asr_module.ResponseType.FINAL_RESULT
+    assert parsed.text == "你好，世界。"
+
+
+@pytest.mark.asyncio
+async def test_session_finished_forwards_trailing_final_before_terminal_event():
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    state = _SessionState(session_started=True)
+    final_raw = encode_result_response({
+        "results": [{"text": "末尾结果", "is_interim": False, "is_vad_finished": True}]
+    })
+    ws = FakeResponseWebSocket(
+        encode_response("SessionFinished"), final_raw, encode_response("TaskFinished")
+    )
+    queue = asyncio.Queue()
+
+    await client._receive_responses(ws, state, queue)
+
+    first = await queue.get()
+    assert first.type == asr_module.ResponseType.FINAL_RESULT
+    assert first.text == "末尾结果"
+    terminal = await queue.get()
+    assert terminal.type == asr_module.ResponseType.SESSION_FINISHED
+    assert await queue.get() is None
+
+
+@pytest.mark.asyncio
+async def test_session_failed_error_is_delivered_without_waiting_for_task_ack():
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", recv_timeout=5.0)
+    )
+    state = _SessionState(session_started=True)
+    failed = AsrResponse()
+    failed.message_type = "SessionFailed"
+    failed.status_message = "read backend response: rpc error: code = 2 desc = service discovery failure"
+    ws = FakeResponseWebSocket(failed.SerializeToString())
+    queue = asyncio.Queue()
+
+    await client._receive_responses(ws, state, queue)
+
+    assert [AsrRequest.FromString(m).method_name for m in ws.messages] == ["FinishTask"]
     error = await queue.get()
     assert error.type == asr_module.ResponseType.ERROR
-    assert "TaskFinished acknowledgement" in error.error_msg
+    assert "service discovery failure" in error.error_msg
     assert await queue.get() is None
+
+
+@pytest.mark.asyncio
+async def test_transcribe_joins_multiple_final_segments(monkeypatch):
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+
+    async def fake_stream(audio, *, realtime=False):
+        yield asr_module.ASRResponse(asr_module.ResponseType.FINAL_RESULT, text="第一段。")
+        yield asr_module.ASRResponse(asr_module.ResponseType.FINAL_RESULT, text="第二段。")
+        yield asr_module.ASRResponse(asr_module.ResponseType.SESSION_FINISHED)
+
+    monkeypatch.setattr(client, "transcribe_stream", fake_stream)
+
+    assert await client.transcribe(b"pcm") == "第一段。第二段。"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_stream_retries_transient_service_discovery_failure(monkeypatch):
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", max_attempts=3, retry_backoff=0)
+    )
+    client._encoder._encoder = FakeOpusEncoder()
+    calls = []
+
+    async def fake_once(opus_frames, *, realtime=False):
+        calls.append(len(opus_frames))
+        if len(calls) == 1:
+            yield asr_module.ASRResponse(
+                asr_module.ResponseType.ERROR,
+                error_msg="read backend response: rpc error: code = 2 desc = service discovery failure",
+            )
+            return
+        yield asr_module.ASRResponse(asr_module.ResponseType.FINAL_RESULT, text="ok")
+        yield asr_module.ASRResponse(asr_module.ResponseType.SESSION_FINISHED)
+
+    monkeypatch.setattr(client, "_transcribe_stream_once", fake_once)
+
+    events = [event async for event in client.transcribe_stream(b"\x00\x00" * 320)]
+
+    assert [event.type for event in events] == [
+        asr_module.ResponseType.FINAL_RESULT,
+        asr_module.ResponseType.SESSION_FINISHED,
+    ]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_transcribe_stream_returns_error_after_retry_attempts_exhausted(monkeypatch):
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", max_attempts=2, retry_backoff=0)
+    )
+    client._encoder._encoder = FakeOpusEncoder()
+    calls = []
+
+    async def fake_once(opus_frames, *, realtime=False):
+        calls.append(1)
+        yield asr_module.ASRResponse(
+            asr_module.ResponseType.ERROR,
+            error_msg="service discovery failure",
+        )
+
+    monkeypatch.setattr(client, "_transcribe_stream_once", fake_once)
+
+    events = [event async for event in client.transcribe_stream(b"\x00\x00" * 320)]
+
+    assert [event.type for event in events] == [asr_module.ResponseType.ERROR]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_transcribe_stream_does_not_retry_non_transient_errors(monkeypatch):
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", max_attempts=3, retry_backoff=0)
+    )
+    client._encoder._encoder = FakeOpusEncoder()
+    calls = []
+
+    async def fake_once(opus_frames, *, realtime=False):
+        calls.append(1)
+        yield asr_module.ASRResponse(
+            asr_module.ResponseType.ERROR, error_msg="unauthorized token"
+        )
+
+    monkeypatch.setattr(client, "_transcribe_stream_once", fake_once)
+
+    events = [event async for event in client.transcribe_stream(b"\x00\x00" * 320)]
+
+    assert [event.type for event in events] == [asr_module.ResponseType.ERROR]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_transcribe_realtime_retries_transient_error_and_replays_audio(monkeypatch):
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", max_attempts=2, retry_backoff=0)
+    )
+    calls = []
+
+    async def fake_once(audio_source):
+        chunks = []
+        async for chunk in audio_source:
+            chunks.append(chunk)
+        calls.append(chunks)
+        if len(calls) == 1:
+            yield asr_module.ASRResponse(
+                asr_module.ResponseType.ERROR,
+                error_msg="read backend response: rpc error: code = 2 desc = service discovery failure",
+            )
+            return
+        yield asr_module.ASRResponse(asr_module.ResponseType.FINAL_RESULT, text="hello")
+        yield asr_module.ASRResponse(asr_module.ResponseType.SESSION_FINISHED)
+
+    monkeypatch.setattr(client, "_transcribe_realtime_once", fake_once)
+
+    async def source():
+        yield b"a"
+        yield b"b"
+
+    events = [event async for event in client.transcribe_realtime(source())]
+
+    assert [event.type for event in events] == [
+        asr_module.ResponseType.FINAL_RESULT,
+        asr_module.ResponseType.SESSION_FINISHED,
+    ]
+    assert calls == [[b"a", b"b"], [b"a", b"b"]]
 
 
 @pytest.mark.asyncio

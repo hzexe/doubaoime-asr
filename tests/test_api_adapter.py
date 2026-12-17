@@ -44,6 +44,32 @@ async def test_file_api_consumes_normalized_final_event_and_cleans_temp_file(mon
     assert engine.file_bytes == b"sample-audio"
     assert engine.path is not None and not engine.path.exists()
 
+
+@pytest.mark.asyncio
+async def test_file_api_concatenates_multiple_final_segments(monkeypatch):
+    class MultiFinalEngine:
+        async def transcribe_file(self, audio):
+            yield EngineEvent(EngineEventType.FINAL, text="第一段。")
+            yield EngineEvent(EngineEventType.FINAL, text="第二段。")
+            yield EngineEvent(EngineEventType.SESSION_FINISHED)
+
+    monkeypatch.setattr(server, "get_engine", lambda: MultiFinalEngine())
+    upload = UploadFile(filename="long.wav", file=io.BytesIO(b"sample-audio"))
+
+    response = await server.transcribe(
+        file=upload,
+        model="doubao-asr",
+        language=None,
+        response_format="json",
+        prompt=None,
+        temperature=None,
+        timestamp_granularities=None,
+        key="",
+    )
+
+    assert json.loads(response.body) == {"text": "第一段。第二段。"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "kwargs, expected",
