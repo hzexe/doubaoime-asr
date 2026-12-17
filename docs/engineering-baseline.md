@@ -52,9 +52,15 @@ curl http://127.0.0.1:8000/readyz
 docker compose logs -f doubaoime-asr
 ```
 
-停止：`docker compose down`。持久化凭据位于宿主机 `./data/credentials.json`；该目录包含敏感设备凭据，不应提交版本库或公开分享。
+停止：`docker compose down`。持久化凭据位于宿主机 `./data/credentials.json`；首次启动时如果文件不存在，SDK 会自动注册设备、获取 ASR Token 并写入该文件，后续启动直接复用。该目录包含敏感设备凭据，不应提交版本库或公开分享。
 
-## 3. 配置项
+凭据初始化行为：
+
+- 文件不存在：自动注册设备并获取 Token，成功后原子写入；POSIX 系统权限限制为仅文件所有者可读写。
+- 文件存在且有效：直接复用设备 ID 和 Token，不重复注册。
+- 文件存在但 Token 为空：保留已有设备 ID，仅重新获取 Token 并更新缓存。
+- 文件存在但 JSON 损坏或缺少设备 ID：启动初始化明确报错，不自动覆盖，以免丢失原有凭据。
+- 同一凭据路径的并发初始化通过锁文件串行化，避免多个进程重复注册。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -64,7 +70,6 @@ docker compose logs -f doubaoime-asr
 | `PORT` | `8000` | HTTP 监听端口，必须为整数 |
 
 `.env.example` 只包含占位值。真实密钥和 `credentials.json` 不得写入源码、测试 fixture、日志或 Issue。
-
 ## 4. 健康检查
 
 - `GET /healthz`：进程存活探针，不初始化 ASR 配置、不注册设备、不访问豆包上游。

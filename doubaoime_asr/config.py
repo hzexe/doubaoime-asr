@@ -1,9 +1,13 @@
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Optional, Union
+
 from pydantic import BaseModel
 
 
@@ -17,6 +21,35 @@ from .constants import (
 )
 from .device import DeviceCredentials, register_device, get_asr_token
 from .sami import get_sami_token
+
+
+@contextmanager
+def _credential_file_lock(path: Path):
+    """Serialize credential initialization across threads and processes."""
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if lock_file.seek(0, os.SEEK_END) == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _jwt_is_expired(token: str, margin: int = 60) -> bool:
@@ -126,90 +159,117 @@ class ASRConfig:
     _wave_client: Optional[object] = field(default=None, repr=False)
 
     def _load_credentials_from_file(self) -> Optional[DeviceCredentials]:
-        """
-        从缓存文件中加载凭据信息
-        """
+        """Load credentials; never treat a corrupt existing file as a cache miss."""
         if self.credential_path is None:
             return None
 
         path = Path(self.credential_path).expanduser()
         if not path.exists():
             return None
-        
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.loads(f.read())
-                return DeviceCredentials(**data)
 
-        except (json.JSONDecodeError, OSError):
-            return None
-    
+        try:
+            with path.open("r", encoding="utf-8") as file:
+                data = json.load(file)
+            credentials = DeviceCredentials.model_validate(data)
+        except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Credentials file exists but cannot be read: {path}. "
+                "Fix or move the file; it was not overwritten."
+            ) from exc
+
+        if not credentials.device_id:
+            raise ValueError(
+                f"Credentials file exists but has no device_id: {path}. "
+                "It was not overwritten."
+            )
+        return credentials
+
     def _save_credentials_to_file(self, creds: DeviceCredentials):
-        """
-        保存凭据至缓存文件
-        """
+        """Atomically persist credentials with owner-only permissions on POSIX."""
         if self.credential_path is None:
             return
-        
+
         path = Path(self.credential_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as file:
+                temp_path = Path(file.name)
+                json.dump(creds.model_dump(), file, indent=2, ensure_ascii=False)
+                file.write("\n")
+                file.flush()
+                os.fsync(file.fileno())
+            if os.name != "nt":
+                os.chmod(temp_path, 0o600)
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None and temp_path.exists():
+                temp_path.unlink()
 
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(creds.model_dump(), f, indent=2, ensure_ascii=False)
-    
     def ensure_credentials(self):
-        """
-        确保凭据已初始化
+        """Load cached credentials or register once and persist the result.
 
-        优先级：
-        1. 直接传入的 device_id/token 参数（最高优先级）
-        2. credential_path 文件中的值
-        3. 自动注册获取（最低优先级）
-
-        如果指定了 credential_path 且文件不存在，会注册设备并保存到文件。
+        A present but invalid cache fails closed. A missing cache is initialized
+        under a cross-process lock so concurrent workers do not register multiple
+        devices or overwrite one another's credentials.
         """
         if self._initialized:
             return
-        
-        # 保存直接通过参数传入的凭据，用于进行覆盖
+
         user_device_id = self.device_id
         user_token = self.token
+        credential_path = (
+            Path(self.credential_path).expanduser()
+            if self.credential_path is not None else None
+        )
 
-        # 尝试从文件中加载凭据
-        file_creds = self._load_credentials_from_file()
-        if file_creds:
-            self._credentials = file_creds
-            # 使用文件中的值作为默认
+        def initialize():
+            file_creds = self._load_credentials_from_file()
+            if file_creds is not None:
+                self._credentials = file_creds
+                if self.device_id is None:
+                    self.device_id = file_creds.device_id
+                if self.token is None and file_creds.token:
+                    self.token = file_creds.token
+
+            changed = False
             if self.device_id is None:
-                self.device_id = file_creds.device_id
+                self._credentials = register_device()
+                if self._credentials is None or not self._credentials.device_id:
+                    raise RuntimeError("Device registration did not return a valid device_id")
+                self.device_id = self._credentials.device_id
+                changed = True
+
             if self.token is None:
-                self.token = file_creds.token
-        
-        # 如果 device_id 仍为 None, 则注册设备
-        need_save = False
-        if self.device_id is None:
-            self._credentials = register_device()
-            self.device_id = self._credentials.device_id
-            need_save = True
-        
-        # 如果 token 仍为 None, 则获取 token
-        if self.token is None:
-            cdid = self._credentials.cdid if self._credentials else None
-            self.token = get_asr_token(self.device_id, cdid)
-        
-        # 如果指定了 credential_path 且有新注册的凭据，则保存至文件
-        if self.credential_path and need_save and self._credentials:
-            self._credentials.token = self.token
-            self._save_credentials_to_file(self._credentials)
-        
-        # 覆盖用户传入的参数
+                cdid = self._credentials.cdid if self._credentials else None
+                self.token = get_asr_token(self.device_id, cdid)
+                if not self.token:
+                    raise RuntimeError("ASR token endpoint returned an empty token")
+                changed = True
+
+            if credential_path is not None and (changed or file_creds is None):
+                if self._credentials is None:
+                    self._credentials = DeviceCredentials(device_id=self.device_id)
+                self._credentials.device_id = self.device_id
+                self._credentials.token = self.token
+                self._save_credentials_to_file(self._credentials)
+
+            self._initialized = True
+
+        if credential_path is None:
+            initialize()
+        else:
+            with _credential_file_lock(credential_path):
+                initialize()
+
+        # Explicit constructor values continue to override the cache for this instance.
         if user_device_id is not None:
             self.device_id = user_device_id
-        
         if user_token is not None:
             self.token = user_token
-
-        self._initialized = True
     
     @property
     def ws_url(self) -> str:
