@@ -14,7 +14,24 @@ from .asr import (
     transcribe_realtime,
 )
 from .config import ASRConfig
-from .ner import NerResponse, NerResult, NerWord, ner
+from .engine import (
+    ASREngine,
+    DoubaoIMEEngine,
+    EngineError,
+    EngineEvent,
+    EngineEventType,
+)
+
+
+def __getattr__(name):
+    """Load optional NER functionality only when it is requested."""
+    if name in {"NerResponse", "NerResult", "NerWord", "ner"}:
+        from importlib import import_module
+
+        module = import_module(".ner", __name__)
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "DoubaoASR",
@@ -31,6 +48,11 @@ __all__ = [
     "transcribe",
     "transcribe_stream",
     "transcribe_realtime",
+    "ASREngine",
+    "DoubaoIMEEngine",
+    "EngineError",
+    "EngineEvent",
+    "EngineEventType",
     "NerResponse",
     "NerResult",
     "NerWord",

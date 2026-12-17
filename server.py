@@ -51,17 +51,17 @@ def _gen_id(prefix: str = "evt") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"
 
 
-_asr_config = None
+_engine = None
 
 
-def get_config():
-    """获取或初始化 ASR 配置（单例）"""
-    global _asr_config
-    if _asr_config is None:
-        from doubaoime_asr import ASRConfig
-        _asr_config = ASRConfig(credential_path=CREDENTIAL_PATH)
-    return _asr_config
+def get_engine():
+    """获取 SDK 无关的 ASR engine adapter 单例。"""
+    global _engine
+    if _engine is None:
+        from doubaoime_asr.engine import create_engine
 
+        _engine = create_engine(credential_path=CREDENTIAL_PATH)
+    return _engine
 
 def build_session_object(
     model: str,
@@ -139,7 +139,7 @@ async def transcribe(
     response_format: str = Form(default="json"),
     key: str = Security(verify_key),
 ):
-    """Whisper 兼容的非流式语音识别"""
+    """Whisper 兼容的非流式语音识别。"""
     try:
         audio_bytes = await file.read()
         suffix = Path(file.filename or "audio.wav").suffix or ".wav"
@@ -148,25 +148,32 @@ async def transcribe(
             tmp_path = tmp.name
 
         try:
-            from doubaoime_asr import transcribe as asr_transcribe
-            config = get_config()
-            result = await asr_transcribe(tmp_path, config=config)
+            from doubaoime_asr.engine import EngineEventType
+
+            result = ""
+            async for event in get_engine().transcribe_file(tmp_path):
+                if event.type is EngineEventType.FINAL:
+                    result = event.text
+                elif event.type is EngineEventType.ERROR:
+                    detail = event.error.to_public_dict() if event.error else {
+                        "message": "ASR engine failed", "source": "unknown"
+                    }
+                    raise HTTPException(status_code=502, detail=detail)
         finally:
             os.unlink(tmp_path)
 
         if response_format == "text":
             return result
-        elif response_format in ("srt", "vtt", "verbose_json"):
+        if response_format in ("srt", "vtt", "verbose_json"):
             return JSONResponse(
                 {"text": result, "segments": [], "language": language or "zh"}
             )
-        else:
-            return JSONResponse({"text": result})
+        return JSONResponse({"text": result})
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 # ── 转写会话创建 ──────────────────────────────────────────
 
 
@@ -271,21 +278,21 @@ async def realtime_asr(
                 continue
 
     async def run_transcription():
-        """运行实时转写，将结果通过 WebSocket 发回"""
+        """运行实时转写，将统一事件映射为 WebSocket 事件。"""
         nonlocal current_item_id, audio_start_ts, total_audio_ms
         try:
-            from doubaoime_asr import transcribe_realtime, ResponseType
-            config = get_config()
-            content_index = 0
-            previous_text = ""  # 用于计算增量 delta
-            previous_item_id = None  # 用于 committed 的 previous_item_id
+            from doubaoime_asr.engine import EngineEventType
 
-            async for response in transcribe_realtime(audio_producer(), config=config):
+            content_index = 0
+            previous_text = ""
+            previous_item_id = None
+
+            async for response in get_engine().transcribe_stream(audio_producer()):
                 try:
-                    if response.type == ResponseType.VAD_START:
+                    if response.type is EngineEventType.VAD_START:
                         current_item_id = _gen_id("item")
                         audio_start_ts = total_audio_ms
-                        previous_text = ""  # 新的语音段，重置增量基准
+                        previous_text = ""
                         await ws.send_json({
                             "event_id": _gen_id(),
                             "type": "input_audio_buffer.speech_started",
@@ -293,11 +300,9 @@ async def realtime_asr(
                             "item_id": current_item_id,
                         })
 
-                    elif response.type == ResponseType.INTERIM_RESULT:
-                        # 计算增量：只返回相比上次新增的部分
+                    elif response.type is EngineEventType.PARTIAL:
                         full_text = response.text or ""
                         if full_text.startswith(previous_text):
-                            # 正常追加模式：只返回新增部分
                             delta = full_text[len(previous_text):]
                             previous_text = full_text
                             if delta:
@@ -309,20 +314,16 @@ async def realtime_asr(
                                     "delta": delta,
                                 })
                         else:
-                            # 修正模式：ASR 修正了之前的识别结果
-                            # 不发送 delta（保持 OpenAI Realtime 兼容）
-                            # 等 completed 给出最终结果
+                            # SDK 没有提供可验证的 replace/offset 语义；保留最新快照，等待 final。
                             previous_text = full_text
 
-                    elif response.type == ResponseType.FINAL_RESULT:
-                        # 先发 committed（告诉客户端这句话断句了，带排序信息）
+                    elif response.type is EngineEventType.FINAL:
                         await ws.send_json({
                             "event_id": _gen_id(),
                             "type": "input_audio_buffer.committed",
                             "item_id": current_item_id,
                             "previous_item_id": previous_item_id,
                         })
-                        # 再发 completed（最终识别结果）
                         await ws.send_json({
                             "event_id": _gen_id(),
                             "type": "conversation.item.input_audio_transcription.completed",
@@ -331,12 +332,11 @@ async def realtime_asr(
                             "transcript": response.text,
                         })
                         previous_item_id = current_item_id
-                        current_item_id = _gen_id("item")  # 为下一句生成新的 item_id
+                        current_item_id = _gen_id("item")
                         content_index += 1
-                        previous_text = ""  # 最终结果后重置
+                        previous_text = ""
 
-                    elif response.type == ResponseType.SESSION_FINISHED:
-                        # 如果还有未完成的句子，发送 committed + completed
+                    elif response.type is EngineEventType.SESSION_FINISHED:
                         if previous_text:
                             await ws.send_json({
                                 "event_id": _gen_id(),
@@ -351,7 +351,7 @@ async def realtime_asr(
                                 "content_index": content_index,
                                 "transcript": previous_text,
                             })
-                        
+
                         await ws.send_json({
                             "event_id": _gen_id(),
                             "type": "input_audio_buffer.speech_stopped",
@@ -359,22 +359,21 @@ async def realtime_asr(
                             "item_id": current_item_id,
                         })
 
-                    elif response.type == ResponseType.ERROR:
+                    elif response.type is EngineEventType.ERROR:
+                        error = response.error.to_public_dict() if response.error else {
+                            "message": "ASR engine failed", "source": "unknown"
+                        }
                         await ws.send_json({
                             "event_id": _gen_id(),
                             "type": "conversation.item.input_audio_transcription.failed",
                             "item_id": current_item_id,
                             "content_index": content_index,
-                            "error": {
-                                "type": "transcription_error",
-                                "code": "asr_error",
-                                "message": response.error_msg or "ASR transcription failed",
-                            },
+                            "error": {"type": "transcription_error", **error},
                         })
 
-                except (WebSocketDisconnect, Exception):
+                except Exception:
                     break
-        except Exception as e:
+        except Exception as exc:
             try:
                 await ws.send_json({
                     "event_id": _gen_id(),
@@ -382,12 +381,11 @@ async def realtime_asr(
                     "error": {
                         "type": "server_error",
                         "code": "internal_error",
-                        "message": str(e),
+                        "message": str(exc),
                     },
                 })
             except Exception:
                 pass
-
     try:
         transcription_task = asyncio.create_task(run_transcription())
 
