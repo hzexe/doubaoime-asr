@@ -34,7 +34,8 @@ app = FastAPI(title="Doubao ASR - OpenAI Compatible")
 
 API_KEY = os.environ.get("API_KEY", "")
 CREDENTIAL_PATH = os.environ.get("CREDENTIAL_PATH", "./credentials.json")
-
+HOST = os.environ.get("HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT", "8000"))
 security = HTTPBearer(auto_error=False)
 
 
@@ -104,6 +105,18 @@ def build_session_object(
 # ── 基础路由 ──────────────────────────────────────────────
 
 
+@app.get("/healthz")
+async def healthz():
+    """进程存活探针；不触发设备注册或上游网络请求。"""
+    return {"status": "ok", "service": "doubaoime-asr"}
+
+
+@app.get("/readyz")
+async def readyz():
+    """应用就绪探针；表示 HTTP 路由已加载，不代表豆包上游可用。"""
+    return {"status": "ready", "service": "doubaoime-asr"}
+
+
 @app.get("/")
 async def root():
     return {
@@ -111,7 +124,6 @@ async def root():
         "service": "doubaoime-asr",
         "endpoints": ["/v1/audio/transcriptions", "/v1/realtime"],
     }
-
 
 @app.get("/v1/models")
 async def list_models(key: str = Security(verify_key)):
@@ -517,4 +529,4 @@ async def realtime_asr(
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host=HOST, port=PORT)
