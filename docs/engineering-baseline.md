@@ -4,7 +4,7 @@
 
 ## 1. 项目与运行入口
 
-- Python 包：`doubaoime-asr`，当前 `pyproject.toml` 版本为 `0.2.0`，要求 Python `>=3.11`。
+- Python 包：`doubaoime-asr`，当前项目发行版本为 `0.2.0`，要求 Python `>=3.11`。
 - 核心客户端：`doubaoime_asr/`；协议定义：`doubaoime_asr/asr.proto`；Protobuf 生成代码：`asr_pb2.py` / `asr_pb2.pyi`。
 - HTTP/WS 服务入口：仓库根目录 `server.py`，通过 `python server.py` 启动；Docker 默认执行同一入口。
 - 配置：`ASRConfig` 在 `doubaoime_asr/config.py`；服务端环境变量在 `server.py` 读取，示例见 `.env.example`。
@@ -13,6 +13,14 @@
 ## 2. 新环境启动
 
 ### 本地开发（Python 3.11+）
+
+```bash
+# 使用 uv（按 uv.lock 安装锁定依赖）
+uv sync --extra dev --extra server
+uv run python server.py
+```
+
+也可使用 pip：
 
 ```bash
 python -m venv .venv
@@ -66,7 +74,7 @@ docker compose logs -f doubaoime-asr
 
 ## 5. SDK 与协议证据
 
-- 底层 SDK 包版本：`pyproject.toml` 当前为 `0.2.0`；Python 依赖范围见 `pyproject.toml`，实际锁定版本见 `uv.lock`。
+- 本仓库 Python 项目发行版本：`0.2.0`（`pyproject.toml`）；这不是独立上游 SDK 的版本号。当前 SDK 实现随仓库源码一同维护，协议定义见 `doubaoime_asr/asr.proto`，Python 依赖实际锁定版本见 `uv.lock`。
 - 本仓库基线提交：`6e216129f0180701abe2b082617ba66adbd865ae`（`docs: add Doubao ASR refactoring research report`）。
 - Protobuf 字段定义以 `doubaoime_asr/asr.proto` 为仓库内可复查依据；消息构建/解析逻辑位于 `doubaoime_asr/asr.py`，设备注册和 token 获取逻辑位于 `device.py` / `config.py`。
 - 研究记录：`docs/research/doubao_asr_research_2026-12-17.md`。它明确标记为静态源码/公开资料审查，未完成真实音频端到端验证。

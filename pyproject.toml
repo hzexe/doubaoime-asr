@@ -38,3 +38,7 @@ where = ["."]
 
 [tool.setuptools.package-data]
 doubaoime_asr = ["*.pyi", "*.proto"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

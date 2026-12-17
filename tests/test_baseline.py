@@ -14,6 +14,17 @@ def test_project_metadata_has_supported_python_baseline():
     assert metadata["project"]["requires-python"] == ">=3.11"
 
 
+def test_lockfile_project_version_matches_metadata():
+    metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    locked_project = next(
+        package for package in lock["package"]
+        if package["name"] == metadata["project"]["name"]
+    )
+    assert locked_project["version"] == metadata["project"]["version"]
+    assert lock["requires-python"] == metadata["project"]["requires-python"]
+
+
 def test_environment_example_documents_all_server_settings():
     example = (ROOT / ".env.example").read_text(encoding="utf-8")
     for setting in ("API_KEY=", "CREDENTIAL_PATH=", "HOST=", "PORT="):
