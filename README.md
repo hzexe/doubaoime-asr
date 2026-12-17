@@ -175,9 +175,9 @@ async def transcribe_realtime(
 | `SESSION_FINISHED` | 会话结束 |
 | `ERROR` | 错误 |
 
-## HTTP 服务端（OpenAI 兼容）
+## HTTP / WebSocket 服务端
 
-提供 OpenAI Whisper / Realtime API 兼容的 HTTP 服务端，方便集成到现有工具链。
+文件接口提供有限的 faster-whisper 风格兼容子集；实时 WebSocket 使用本项目定义的服务协议。两者均不宣称 OpenAI API / Realtime API 全量兼容。
 
 ### Docker 部署（推荐）
 
@@ -229,8 +229,8 @@ python server.py
 
 | 端点 | 方法 | 说明 |
 |------|------|------|
-| `/v1/audio/transcriptions` | POST | Whisper 兼容的非流式识别 |
-| `/v1/realtime` | WebSocket | OpenAI Realtime API 兼容的实时流式识别 |
+| `/v1/audio/transcriptions` | POST | faster-whisper 风格文件转录子集（详见 [文件转录兼容范围](docs/file-transcription.md)） |
+| `/v1/realtime` | WebSocket | 项目自定义的实时音频流协议（协议与事件映射见 Issue #5） |
 | `/v1/realtime/transcription_sessions` | POST | 创建转写会话 |
 | `/v1/models` | GET | 模型列表 |
 

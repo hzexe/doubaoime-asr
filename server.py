@@ -1,9 +1,8 @@
-"""
-OpenAI 兼容的 HTTP/WebSocket 服务端
+"""Doubao IME ASR service.
 
-提供两种接口：
-- POST /v1/audio/transcriptions  非流式识别（Whisper 兼容）
-- WebSocket /v1/realtime          实时流式识别（OpenAI Realtime API 兼容）
+The file endpoint implements a deliberately bounded faster-whisper-style
+transcription contract. The realtime WebSocket is a service protocol, not an
+OpenAI Realtime compatibility claim.
 """
 
 import asyncio
@@ -26,16 +25,18 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import uvicorn
 
-app = FastAPI(title="Doubao ASR - OpenAI Compatible")
+app = FastAPI(title="Doubao IME ASR")
 
 API_KEY = os.environ.get("API_KEY", "")
 CREDENTIAL_PATH = os.environ.get("CREDENTIAL_PATH", "./credentials.json")
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
 security = HTTPBearer(auto_error=False)
 
 
@@ -147,45 +148,80 @@ async def list_models(key: str = Security(verify_key)):
 async def transcribe(
     file: UploadFile = File(...),
     model: str = Form(default="doubao-asr"),
-    language: str = Form(default=None),
+    language: str | None = Form(default=None),
     response_format: str = Form(default="json"),
+    prompt: str | None = Form(default=None),
+    temperature: float | None = Form(default=None),
+    timestamp_granularities: list[str] | None = Form(default=None),
     key: str = Security(verify_key),
 ):
-    """Whisper 兼容的非流式语音识别。"""
+    """Transcribe an uploaded file using the supported faster-whisper-style subset."""
+    if model != "doubao-asr":
+        raise HTTPException(status_code=422, detail="Unsupported model; expected 'doubao-asr'")
+    if language is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="language is not supported by the current Doubao IME SDK adapter",
+        )
+    if response_format not in {"json", "text"}:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"response_format '{response_format}' is not supported; "
+                "only 'json' and 'text' are available because the engine does not expose timestamps"
+            ),
+        )
+    if prompt not in (None, ""):
+        raise HTTPException(status_code=422, detail="prompt is not supported by the current ASR engine")
+    if temperature is not None:
+        raise HTTPException(status_code=422, detail="temperature is not supported by the current ASR engine")
+    if timestamp_granularities:
+        raise HTTPException(
+            status_code=422,
+            detail="timestamp_granularities is not supported because the engine does not expose timestamps",
+        )
+
+    tmp_path = None
+    total_bytes = 0
     try:
-        audio_bytes = await file.read()
         suffix = Path(file.filename or "audio.wav").suffix or ".wav"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(audio_bytes)
             tmp_path = tmp.name
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Uploaded audio exceeds the {MAX_UPLOAD_BYTES}-byte limit",
+                    )
+                tmp.write(chunk)
 
-        try:
-            from doubaoime_asr.engine import EngineEventType
+        if total_bytes == 0:
+            raise HTTPException(status_code=422, detail="Uploaded audio file is empty")
 
-            result = ""
-            async for event in get_engine().transcribe_file(tmp_path):
-                if event.type is EngineEventType.FINAL:
-                    result = event.text
-                elif event.type is EngineEventType.ERROR:
-                    detail = event.error.to_public_dict() if event.error else {
-                        "message": "ASR engine failed", "source": "unknown"
-                    }
-                    raise HTTPException(status_code=502, detail=detail)
-        finally:
-            os.unlink(tmp_path)
+        from doubaoime_asr.engine import EngineEventType
+
+        result = ""
+        async for event in get_engine().transcribe_file(tmp_path):
+            if event.type is EngineEventType.FINAL:
+                result = event.text
+            elif event.type is EngineEventType.ERROR:
+                detail = event.error.to_public_dict() if event.error else {
+                    "message": "ASR engine failed", "source": "unknown"
+                }
+                raise HTTPException(status_code=502, detail=detail)
 
         if response_format == "text":
-            return result
-        if response_format in ("srt", "vtt", "verbose_json"):
-            return JSONResponse(
-                {"text": result, "segments": [], "language": language or "zh"}
-            )
+            return PlainTextResponse(result)
         return JSONResponse({"text": result})
-
     except HTTPException:
         raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=502, detail="ASR engine request failed")
+    finally:
+        await file.close()
+        if tmp_path is not None:
+            Path(tmp_path).unlink(missing_ok=True)
 # ── 转写会话创建 ──────────────────────────────────────────
 
 
