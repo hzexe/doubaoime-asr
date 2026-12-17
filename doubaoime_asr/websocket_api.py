@@ -15,6 +15,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
+from doubaoime_asr.constants import ASR_CHANNELS, ASR_SAMPLE_RATE
 from fastapi import WebSocket, WebSocketDisconnect
 
 MAX_WS_CHUNK_BYTES = int(os.environ.get("MAX_WS_CHUNK_BYTES", str(64 * 1024)))
@@ -22,10 +23,10 @@ MAX_WS_UTTERANCE_BYTES = int(os.environ.get("MAX_WS_UTTERANCE_BYTES", str(25 * 1
 AUDIO_IDLE_TIMEOUT_SECONDS = float(os.environ.get("AUDIO_IDLE_TIMEOUT_SECONDS", "30"))
 WS_IDLE_TIMEOUT_SECONDS = float(os.environ.get("WS_IDLE_TIMEOUT_SECONDS", "120"))
 AUDIO_QUEUE_CHUNKS = 100
-PCM_SAMPLE_RATE = 16000
-PCM_CHANNELS = 1
-PCM_FORMAT = "pcm_s16le"
 
+PCM_FORMAT = "pcm_s16le"
+PCM_SAMPLE_RATE = ASR_SAMPLE_RATE
+PCM_CHANNELS = ASR_CHANNELS
 
 def _id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:24]}"

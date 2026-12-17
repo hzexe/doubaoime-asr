@@ -280,7 +280,12 @@ class DoubaoASR:
                         if resp.type == ResponseType.ERROR:
                             break
 
-                    await send_task
+                    # The upstream may close before the client-side audio iterator ends.
+                    # Cancel the producer instead of waiting indefinitely for more PCM.
+                    if not send_task.done():
+                        send_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await send_task
                 finally:
                     send_task.cancel()
                     recv_task.cancel()
@@ -288,7 +293,6 @@ class DoubaoASR:
                         await send_task
                     with contextlib.suppress(asyncio.CancelledError):
                         await recv_task
-
         except websockets.exceptions.WebSocketException as e:
             raise ASRError(f"WebSocket 错误: {e}") from e
 
@@ -313,6 +317,8 @@ class DoubaoASR:
         async for chunk in audio_source:
             if state.is_finished:
                 break
+            if len(chunk) % 2:
+                raise ValueError("PCM16 audio chunks must contain an even number of bytes")
 
             pcm_buffer += chunk
 
