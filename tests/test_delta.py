@@ -1,12 +1,12 @@
-"""Mock WebSocket smoke test for the API-to-engine event mapping.
+"""Mock end-to-end smoke test for the project WebSocket protocol.
 
 Run with: python tests/test_delta.py
 """
 
 import asyncio
 import json
-import sys
 import socket
+import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,23 +16,14 @@ from websockets.asyncio.client import connect as ws_connect
 from doubaoime_asr.engine import EngineEvent, EngineEventType
 
 
-MOCK_EVENTS = [
-    EngineEvent(EngineEventType.VAD_START),
-    EngineEvent(EngineEventType.PARTIAL, text="你"),
-    EngineEvent(EngineEventType.PARTIAL, text="你好"),
-    EngineEvent(EngineEventType.PARTIAL, text="你好世界"),
-    EngineEvent(EngineEventType.FINAL, text="你好世界"),
-    EngineEvent(EngineEventType.SESSION_FINISHED),
-]
-
-
 class MockEngine:
     async def transcribe_stream(self, audio_source):
+        yield EngineEvent(EngineEventType.VAD_START)
         async for _chunk in audio_source:
-            pass
-        for event in MOCK_EVENTS:
-            yield event
-            await asyncio.sleep(0.01)
+            yield EngineEvent(EngineEventType.PARTIAL, text="你好")
+            yield EngineEvent(EngineEventType.PARTIAL, text="你好世界")
+        yield EngineEvent(EngineEventType.FINAL, text="你好世界")
+        yield EngineEvent(EngineEventType.SESSION_FINISHED)
 
 
 async def run_test():
@@ -49,44 +40,34 @@ async def run_test():
     sock.setblocking(False)
     port = sock.getsockname()[1]
 
-    config = uvicorn.Config(
-        server.app, host="127.0.0.1", port=port, log_level="warning"
-    )
-    srv = uvicorn.Server(config)
+    srv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="warning"))
     task = asyncio.create_task(srv.serve(sockets=[sock]))
     await asyncio.sleep(0.5)
     try:
-        deltas = []
-        transcripts = []
-        event_types = []
-
+        partials = []
+        finals = []
         async with ws_connect(f"ws://127.0.0.1:{port}/v1/realtime") as ws:
-            created = json.loads(await ws.recv())
-            await ws.send(json.dumps({
-                "type": "input_audio_buffer.append",
-                "audio": "AAAA",
-            }))
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            ready = json.loads(await ws.recv())
+            assert ready["type"] == "session.ready"
+            await ws.send(b"\x00\x00" * 320)
+            started = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
+            assert started["type"] == "transcription.speech_started"
+            await ws.send(json.dumps({"type": "audio.commit"}))
 
             while True:
-                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
-                event_type = message["type"]
-                event_types.append(event_type)
-                if event_type == "conversation.item.input_audio_transcription.delta":
-                    deltas.append(message["delta"])
-                elif event_type == "conversation.item.input_audio_transcription.completed":
-                    transcripts.append(message["transcript"])
-                elif event_type == "input_audio_buffer.speech_stopped":
+                event = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
+                if event["type"] == "transcription.partial":
+                    partials.append(event["text"])
+                elif event["type"] == "transcription.final":
+                    finals.append(event["text"])
+                elif event["type"] == "transcription.error":
+                    raise AssertionError(event)
+                elif event["type"] == "audio.committed":
                     break
-                elif event_type == "error":
-                    raise AssertionError(message)
 
-        assert deltas == ["你", "好", "世界"], deltas
-        assert transcripts == ["你好世界"], transcripts
-        assert event_types.index("input_audio_buffer.committed") < event_types.index(
-            "conversation.item.input_audio_transcription.completed"
-        )
-        print("API/engine WebSocket event mapping: passed")
+        assert partials == ["你好", "你好世界"], partials
+        assert finals == ["你好世界"], finals
+        print("Project WebSocket protocol smoke test: passed")
     finally:
         srv.should_exit = True
         await task
@@ -96,5 +77,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(run_test())
     except Exception as exc:
-        print(f"API/engine WebSocket event mapping: failed: {exc}")
+        print(f"Project WebSocket protocol smoke test: failed: {exc}")
         sys.exit(1)

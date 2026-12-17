@@ -211,6 +211,11 @@ docker compose up -d
 |------|--------|------|
 | `API_KEY` | 空（不启用认证） | HTTP/WebSocket 接口的 Bearer Token，留空则任何人都可以调用 |
 | `CREDENTIAL_PATH` | `./credentials.json` | 设备凭据缓存路径，Docker 中建议设为 `/data/credentials.json` |
+| `MAX_UPLOAD_BYTES` | `26214400` | 文件转录上传大小上限（字节） |
+| `MAX_WS_CHUNK_BYTES` | `65536` | WebSocket 单个音频 chunk 大小上限（字节） |
+| `MAX_WS_UTTERANCE_BYTES` | `26214400` | WebSocket 单轮音频大小上限（字节） |
+| `AUDIO_IDLE_TIMEOUT_SECONDS` | `30` | WebSocket 音频源等待后续 chunk 的空闲超时 |
+| `WS_IDLE_TIMEOUT_SECONDS` | `120` | WebSocket 连接空闲超时 |
 
 > 凭据文件会在首次请求时自动生成（自动注册虚拟设备），挂载 `./data:/data` 可以持久化凭据避免重复注册。
 
@@ -230,8 +235,7 @@ python server.py
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/v1/audio/transcriptions` | POST | faster-whisper 风格文件转录子集（详见 [文件转录兼容范围](docs/file-transcription.md)） |
-| `/v1/realtime` | WebSocket | 项目自定义的实时音频流协议（协议与事件映射见 Issue #5） |
-| `/v1/realtime/transcription_sessions` | POST | 创建转写会话 |
+| `/v1/realtime` | WebSocket | 项目自定义的实时音频流协议（详见 [实时 WebSocket 协议](docs/realtime-websocket.md)） |
 | `/v1/models` | GET | 模型列表 |
 
 非流式识别示例：
