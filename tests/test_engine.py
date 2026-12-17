@@ -65,7 +65,6 @@ async def test_file_adapter_maps_partial_final_and_session_finished_and_releases
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_stream_adapter_maps_vad_and_passes_async_audio_source():
     client = FakeClient(None, stream_events=[
         sdk_response(ResponseType.VAD_START),
