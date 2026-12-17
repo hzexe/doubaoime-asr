@@ -35,7 +35,9 @@ def test_health_endpoints_do_not_initialize_asr_credentials(monkeypatch):
     def fail_if_initialized():
         raise AssertionError("health probes must not initialize ASR credentials")
 
-    monkeypatch.setattr(server, "get_config", fail_if_initialized)
+    for factory_name in ("get_config", "get_engine"):
+        if hasattr(server, factory_name):
+            monkeypatch.setattr(server, factory_name, fail_if_initialized)
     routes = {route.path for route in server.app.routes}
 
     assert "/healthz" in routes
