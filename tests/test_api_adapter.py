@@ -34,12 +34,79 @@ async def test_file_api_consumes_normalized_final_event_and_cleans_temp_file(mon
         model="doubao-asr",
         language=None,
         response_format="json",
+        prompt=None,
+        temperature=None,
+        timestamp_granularities=None,
         key="",
     )
 
     assert json.loads(response.body) == {"text": "recognized"}
     assert engine.file_bytes == b"sample-audio"
     assert engine.path is not None and not engine.path.exists()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"model": "whisper-1"}, "Unsupported model"),
+        ({"language": "en"}, "language is not supported"),
+        ({"response_format": "srt"}, "only 'json' and 'text'"),
+        ({"response_format": "vtt"}, "only 'json' and 'text'"),
+        ({"response_format": "verbose_json"}, "only 'json' and 'text'"),
+        ({"prompt": "context"}, "prompt is not supported"),
+        ({"temperature": 0.2}, "temperature is not supported"),
+        ({"timestamp_granularities": ["segment"]}, "timestamp_granularities is not supported"),
+    ],
+)
+async def test_file_api_rejects_unsupported_compatibility_options(kwargs, expected):
+    upload = UploadFile(filename="voice.wav", file=io.BytesIO(b"sample-audio"))
+    args = {
+        "file": upload, "model": "doubao-asr", "language": None,
+        "response_format": "json", "prompt": None, "temperature": None,
+        "timestamp_granularities": None, "key": "",
+    }
+    args.update(kwargs)
+    with pytest.raises(HTTPException) as caught:
+        await server.transcribe(**args)
+    assert caught.value.status_code == 422
+    assert expected in caught.value.detail
+
+
+@pytest.mark.asyncio
+async def test_file_api_returns_plain_text_for_text_format(monkeypatch):
+    engine = FileEngine(EngineEvent(EngineEventType.FINAL, text="recognized"))
+    monkeypatch.setattr(server, "get_engine", lambda: engine)
+    upload = UploadFile(filename="voice.wav", file=io.BytesIO(b"sample-audio"))
+    response = await server.transcribe(
+        file=upload, model="doubao-asr", language=None, response_format="text",
+        prompt=None, temperature=None, timestamp_granularities=None, key="",
+    )
+    assert response.body == b"recognized"
+    assert response.media_type == "text/plain"
+
+
+@pytest.mark.asyncio
+async def test_file_api_rejects_empty_upload():
+    upload = UploadFile(filename="empty.wav", file=io.BytesIO(b""))
+    with pytest.raises(HTTPException) as caught:
+        await server.transcribe(
+            file=upload, model="doubao-asr", language=None, response_format="json",
+            prompt=None, temperature=None, timestamp_granularities=None, key="",
+        )
+    assert caught.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_file_api_enforces_upload_size_limit(monkeypatch):
+    monkeypatch.setattr(server, "MAX_UPLOAD_BYTES", 4)
+    upload = UploadFile(filename="large.wav", file=io.BytesIO(b"12345"))
+    with pytest.raises(HTTPException) as caught:
+        await server.transcribe(
+            file=upload, model="doubao-asr", language=None, response_format="json",
+            prompt=None, temperature=None, timestamp_granularities=None, key="",
+        )
+    assert caught.value.status_code == 413
+
 
 
 @pytest.mark.asyncio
@@ -60,6 +127,9 @@ async def test_file_api_preserves_unknown_error_source_without_custom_code(monke
             model="doubao-asr",
             language=None,
             response_format="json",
+            prompt=None,
+            temperature=None,
+            timestamp_granularities=None,
             key="",
         )
 
