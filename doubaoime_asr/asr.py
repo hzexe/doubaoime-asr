@@ -28,6 +28,7 @@ class ResponseType(Enum):
     TASK_STARTED = auto()
     SESSION_STARTED = auto()
     SESSION_FINISHED = auto()
+    TASK_FINISHED = auto()
     VAD_START = auto()
     INTERIM_RESULT = auto()
     FINAL_RESULT = auto()
@@ -122,6 +123,10 @@ class _SessionState(BaseModel):
     request_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     final_text: str = ""
     is_finished: bool = False
+    session_started: bool = False
+    finish_task_sent: bool = False
+    finish_task_acknowledged: bool = False
+    finish_task_ack_waited: bool = False
     error: Optional[ASRResponse] = None
 
 
@@ -182,8 +187,12 @@ class DoubaoASR:
                 open_timeout=self.config.connect_timeout,
             ) as ws:
                 # 初始化会话
-                async for resp in self._initialize_session(ws, state):
-                    yield resp
+                try:
+                    async for resp in self._initialize_session(ws, state):
+                        yield resp
+                except BaseException:
+                    await self._finish_task_if_needed(ws, state)
+                    raise
 
                 # 响应队列
                 response_queue: asyncio.Queue[Optional[ASRResponse]] = asyncio.Queue()
@@ -226,6 +235,7 @@ class DoubaoASR:
                         await send_task
                     with contextlib.suppress(asyncio.CancelledError):
                         await recv_task
+                    await self._finish_task_if_needed(ws, state)
 
         except websockets.exceptions.WebSocketException as e:
             raise ASRError(f"WebSocket 错误: {e}") from e
@@ -252,8 +262,12 @@ class DoubaoASR:
                 open_timeout=self.config.connect_timeout,
             ) as ws:
                 # 初始化会话
-                async for resp in self._initialize_session(ws, state):
-                    yield resp
+                try:
+                    async for resp in self._initialize_session(ws, state):
+                        yield resp
+                except BaseException:
+                    await self._finish_task_if_needed(ws, state)
+                    raise
 
                 # 响应队列
                 response_queue: asyncio.Queue[Optional[ASRResponse]] = asyncio.Queue()
@@ -293,6 +307,7 @@ class DoubaoASR:
                         await send_task
                     with contextlib.suppress(asyncio.CancelledError):
                         await recv_task
+                    await self._finish_task_if_needed(ws, state)
         except websockets.exceptions.WebSocketException as e:
             raise ASRError(f"WebSocket 错误: {e}") from e
 
@@ -302,17 +317,42 @@ class DoubaoASR:
         audio_source: AsyncIterator[AudioChunk],
         state: _SessionState,
     ):
-        """
-        从异步迭代器读取 PCM 数据并实时发送
-        """
-        timestamp_ms = int(time.time() * 1000)
+        """Encode PCM chunks and pace burst input to the configured audio clock."""
         frame_index = 0
         pcm_buffer = b""
+        loop = asyncio.get_running_loop()
+        stream_started_at: float | None = None
+        timestamp_ms = 0
 
         samples_per_frame = (
             self.config.sample_rate * self.config.frame_duration_ms // 1000
         )
         bytes_per_frame = samples_per_frame * 2  # 16-bit
+        frame_interval = self.config.frame_duration_ms / 1000.0
+
+        async def send_frame(pcm_frame: bytes, frame_state: FrameState) -> None:
+            nonlocal frame_index, stream_started_at, timestamp_ms
+            if stream_started_at is None:
+                stream_started_at = loop.time()
+                timestamp_ms = int(time.time() * 1000)
+
+            # Microphone sources naturally arrive in real time. If a client or
+            # scheduler replays buffered PCM in a burst, pace frames against the
+            # audio clock instead of overwhelming the upstream ASR service.
+            target_send_at = stream_started_at + frame_index * frame_interval
+            delay = target_send_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            opus_frame = self._encoder.encoder.encode(pcm_frame, samples_per_frame)
+            msg = _build_asr_request(
+                opus_frame,
+                state.request_id,
+                frame_state,
+                timestamp_ms + frame_index * self.config.frame_duration_ms,
+            )
+            await ws.send(msg)
+            frame_index += 1
 
         async for chunk in audio_source:
             if state.is_finished:
@@ -321,63 +361,63 @@ class DoubaoASR:
                 raise ValueError("PCM16 audio chunks must contain an even number of bytes")
 
             pcm_buffer += chunk
-
-            # 当缓冲区有足够数据时，编码并发送
-            while len(pcm_buffer) >= bytes_per_frame:
+            while len(pcm_buffer) >= bytes_per_frame and not state.is_finished:
                 pcm_frame = pcm_buffer[:bytes_per_frame]
                 pcm_buffer = pcm_buffer[bytes_per_frame:]
-
-                # 编码为 Opus
-                opus_frame = self._encoder.encoder.encode(pcm_frame, samples_per_frame)
-
-                # 确定帧状态（实时模式下不知道最后一帧，使用 FIRST/MIDDLE）
-                if frame_index == 0:
-                    frame_state = FrameState.FRAME_STATE_FIRST
-                else:
-                    frame_state = FrameState.FRAME_STATE_MIDDLE
-
-                msg = _build_asr_request(
-                    opus_frame,
-                    state.request_id,
-                    frame_state,
-                    timestamp_ms + frame_index * self.config.frame_duration_ms,
+                frame_state = (
+                    FrameState.FRAME_STATE_FIRST
+                    if frame_index == 0
+                    else FrameState.FRAME_STATE_MIDDLE
                 )
-                await ws.send(msg)
-                frame_index += 1
+                await send_frame(pcm_frame, frame_state)
 
-        # 迭代器结束，处理剩余数据
         if pcm_buffer and not state.is_finished:
-            # 补零到完整帧
-            if len(pcm_buffer) < bytes_per_frame:
-                pcm_buffer += b"\x00" * (bytes_per_frame - len(pcm_buffer))
-
-            opus_frame = self._encoder.encoder.encode(pcm_buffer, samples_per_frame)
-
-            msg = _build_asr_request(
-                opus_frame,
-                state.request_id,
-                FrameState.FRAME_STATE_LAST,
-                timestamp_ms + frame_index * self.config.frame_duration_ms,
-            )
-            await ws.send(msg)
+            # Pad a short tail to one complete Opus frame.
+            pcm_buffer += b"\x00" * (bytes_per_frame - len(pcm_buffer))
+            await send_frame(pcm_buffer, FrameState.FRAME_STATE_LAST)
         elif frame_index > 0 and not state.is_finished:
-            # 没有剩余数据，但需要发送一个 LAST 帧标记
-            # 发送一个空的 LAST 帧（静音）
-            silent_frame = b"\x00" * bytes_per_frame
-            opus_frame = self._encoder.encoder.encode(silent_frame, samples_per_frame)
-
-            msg = _build_asr_request(
-                opus_frame,
-                state.request_id,
-                FrameState.FRAME_STATE_LAST,
-                timestamp_ms + frame_index * self.config.frame_duration_ms,
+            # Mark an exact frame boundary with one terminal silence frame.
+            await send_frame(
+                b"\x00" * bytes_per_frame, FrameState.FRAME_STATE_LAST
             )
-            await ws.send(msg)
 
-        # FinishSession
         if not state.is_finished:
             await ws.send(_build_finish_session(state.request_id, self.config.get_token()))
-    
+
+    async def _finish_task_if_needed(
+        self, ws: ClientConnection, state: _SessionState, *, wait_for_ack: bool = True
+    ) -> bool:
+        """Release an established upstream task and optionally await TaskFinished."""
+        if not state.session_started:
+            return True
+        if not state.finish_task_sent:
+            try:
+                await ws.send(_build_finish_task(state.request_id, self.config.get_token()))
+            except Exception:
+                # The peer may already have closed; cleanup must not mask the original result.
+                return False
+            state.finish_task_sent = True
+
+        if not wait_for_ack or state.finish_task_acknowledged:
+            return True
+        if state.finish_task_ack_waited:
+            return False
+
+        state.finish_task_ack_waited = True
+        try:
+            while True:
+                response = await asyncio.wait_for(
+                    ws.recv(), timeout=self.config.recv_timeout
+                )
+                parsed = _parse_response(response)
+                if parsed.type == ResponseType.TASK_FINISHED:
+                    state.finish_task_acknowledged = True
+                    return True
+                if parsed.type == ResponseType.ERROR:
+                    return False
+        except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+            return False
+
     async def _initialize_session(self, ws: ClientConnection, state: _SessionState) -> AsyncIterator[ASRResponse]:
         """
         初始化 ASR 会话
@@ -400,6 +440,7 @@ class DoubaoASR:
         parsed = _parse_response(resp)
         if parsed.type == ResponseType.ERROR:
             raise ASRError(f'StartSession 失败：{parsed.error_msg}', parsed)
+        state.session_started = True
         yield parsed
 
     async def _send_audio(
@@ -451,11 +492,28 @@ class DoubaoASR:
         """
         try:
             while not state.is_finished:
-                response = await ws.recv()
+                if state.finish_task_sent:
+                    try:
+                        response = await asyncio.wait_for(
+                            ws.recv(), timeout=self.config.recv_timeout
+                        )
+                    except asyncio.TimeoutError:
+                        timeout_response = ASRResponse(
+                            type=ResponseType.ERROR,
+                            error_msg="Timed out waiting for TaskFinished acknowledgement",
+                        )
+                        state.error = timeout_response
+                        state.is_finished = True
+                        await queue.put(timeout_response)
+                        break
+                else:
+                    response = await ws.recv()
                 resp = _parse_response(response)
 
                 if resp.type == ResponseType.ERROR:
                     state.error = resp
+                    if state.session_started:
+                        await self._finish_task_if_needed(ws, state)
                     state.is_finished = True
                     await queue.put(resp)
                     break
@@ -463,8 +521,27 @@ class DoubaoASR:
                     # 心跳包也放入队列，用于重置超时计时器
                     await queue.put(resp)
                 elif resp.type == ResponseType.SESSION_FINISHED:
+                    # FinishSession only closes the utterance. The upstream task
+                    # must also be explicitly released or it can retain a device
+                    # concurrency slot until server-side timeout cleanup.
+                    if not await self._finish_task_if_needed(ws, state):
+                        failure = ASRResponse(
+                            type=ResponseType.ERROR,
+                            error_msg="Failed to receive TaskFinished acknowledgement after FinishTask",
+                        )
+                        state.error = failure
+                        state.is_finished = True
+                        await queue.put(failure)
+                        break
+                    # The helper consumed TaskFinished; only now report completion.
                     state.is_finished = True
                     await queue.put(resp)
+                    break
+                elif resp.type == ResponseType.TASK_FINISHED:
+                    state.finish_task_acknowledged = True
+                    state.finish_task_ack_waited = True
+                    state.is_finished = True
+                    await queue.put(ASRResponse(type=ResponseType.SESSION_FINISHED))
                     break
                 elif resp.type == ResponseType.FINAL_RESULT:
                     state.final_text = resp.text
@@ -507,6 +584,16 @@ def _build_finish_session(request_id: str, token: str) -> bytes:
     request.token = token
     request.service_name = "ASR"
     request.method_name = "FinishSession"
+    request.request_id = request_id
+    return request.SerializeToString()
+
+
+def _build_finish_task(request_id: str, token: str) -> bytes:
+    """Build FinishTask to release the server-side ASR task and quota."""
+    request = AsrRequest()
+    request.token = token
+    request.service_name = "ASR"
+    request.method_name = "FinishTask"
     request.request_id = request_id
     return request.SerializeToString()
 
@@ -610,6 +697,9 @@ def _parse_response(data: bytes) -> ASRResponse:
 
     if message_type == "SessionFinished":
         return ASRResponse(type=ResponseType.SESSION_FINISHED)
+
+    if message_type == "TaskFinished":
+        return ASRResponse(type=ResponseType.TASK_FINISHED)
 
     if message_type in ("TaskFailed", "SessionFailed"):
         return ASRResponse(type=ResponseType.ERROR, error_msg=status_message)

@@ -6,7 +6,7 @@ import doubaoime_asr.asr as asr_module
 from doubaoime_asr.asr import DoubaoASR, FrameState, _SessionState
 from doubaoime_asr.config import ASRConfig
 from doubaoime_asr.constants import ASR_CHANNELS, ASR_FRAME_DURATION_MS, ASR_SAMPLE_RATE
-from doubaoime_asr.asr_pb2 import AsrRequest
+from doubaoime_asr.asr_pb2 import AsrRequest, AsrResponse
 
 
 class FakeOpusEncoder:
@@ -167,3 +167,159 @@ async def test_upstream_receiver_close_cancels_blocked_audio_producer(monkeypatc
     assert events == []
     assert started.is_set()
     assert closed.is_set()
+
+
+class FakeResponseWebSocket(FakeWebSocket):
+    def __init__(self, *responses):
+        super().__init__()
+        self.responses = list(responses)
+
+    async def recv(self):
+        if not self.responses:
+            raise AssertionError("unexpected receive after terminal response")
+        return self.responses.pop(0)
+
+
+def encode_response(message_type):
+    response = AsrResponse()
+    response.message_type = message_type
+    return response.SerializeToString()
+
+
+@pytest.mark.asyncio
+async def test_session_finished_sends_finish_task_before_reporting_terminal_event():
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    state = _SessionState(session_started=True)
+    ws = FakeResponseWebSocket(
+        encode_response("SessionFinished"), encode_response("TaskFinished")
+    )
+    queue = asyncio.Queue()
+
+    await client._receive_responses(ws, state, queue)
+
+    assert [AsrRequest.FromString(message).method_name for message in ws.messages] == [
+        "FinishTask"
+    ]
+    finish_task = AsrRequest.FromString(ws.messages[0])
+    assert finish_task.token == "test-token"
+    assert finish_task.service_name == "ASR"
+    assert finish_task.request_id == state.request_id
+    terminal = await queue.get()
+    assert terminal.type == asr_module.ResponseType.SESSION_FINISHED
+    assert await queue.get() is None
+    assert state.is_finished
+    assert state.finish_task_sent
+
+
+@pytest.mark.asyncio
+async def test_finish_task_cleanup_is_idempotent():
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    state = _SessionState(session_started=True)
+    ws = FakeResponseWebSocket(encode_response("TaskFinished"))
+
+    await client._finish_task_if_needed(ws, state)
+    await client._finish_task_if_needed(ws, state)
+
+    assert len(ws.messages) == 1
+    assert AsrRequest.FromString(ws.messages[0]).method_name == "FinishTask"
+
+
+def test_task_finished_is_accepted_as_a_terminal_acknowledgement():
+    parsed = asr_module._parse_response(encode_response("TaskFinished"))
+    assert parsed.type == asr_module.ResponseType.TASK_FINISHED
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_session_start_releases_upstream_task(monkeypatch):
+    socket = FakeResponseWebSocket(encode_response("TaskFinished"))
+
+    class FakeSocketContext:
+        async def __aenter__(self):
+            return socket
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def initialize(_ws, state):
+        yield asr_module.ASRResponse(type=asr_module.ResponseType.TASK_STARTED)
+        state.session_started = True
+        yield asr_module.ASRResponse(type=asr_module.ResponseType.SESSION_STARTED)
+
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    monkeypatch.setattr(
+        asr_module.websockets, "connect", lambda *args, **kwargs: FakeSocketContext()
+    )
+    monkeypatch.setattr(client, "_initialize_session", initialize)
+    stream = client.transcribe_realtime(collect_chunks(b"\x00\x00"))
+
+    assert (await anext(stream)).type == asr_module.ResponseType.TASK_STARTED
+    assert (await anext(stream)).type == asr_module.ResponseType.SESSION_STARTED
+    await stream.aclose()
+
+    assert [AsrRequest.FromString(message).method_name for message in socket.messages] == [
+        "FinishTask"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_task_finished_ack_does_not_send_finish_task_again():
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    state = _SessionState(session_started=True)
+    ws = FakeResponseWebSocket(encode_response("TaskFinished"))
+    queue = asyncio.Queue()
+
+    await client._receive_responses(ws, state, queue)
+
+    assert ws.messages == []
+    assert (await queue.get()).type == asr_module.ResponseType.SESSION_FINISHED
+    assert await queue.get() is None
+
+
+class BlockingResponseWebSocket(FakeResponseWebSocket):
+    async def recv(self):
+        if self.responses:
+            return self.responses.pop(0)
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_missing_task_finished_ack_is_reported_as_error():
+    client = DoubaoASR(
+        ASRConfig(token="test-token", device_id="test-device", recv_timeout=0.01)
+    )
+    state = _SessionState(session_started=True)
+    ws = BlockingResponseWebSocket(encode_response("SessionFinished"))
+    queue = asyncio.Queue()
+
+    await client._receive_responses(ws, state, queue)
+
+    assert len(ws.messages) == 1
+    assert AsrRequest.FromString(ws.messages[0]).method_name == "FinishTask"
+    error = await queue.get()
+    assert error.type == asr_module.ResponseType.ERROR
+    assert "TaskFinished acknowledgement" in error.error_msg
+    assert await queue.get() is None
+
+
+@pytest.mark.asyncio
+async def test_realtime_sender_paces_burst_pcm_to_audio_clock(monkeypatch):
+    client = DoubaoASR(ASRConfig(token="test-token", device_id="test-device"))
+    opus = FakeOpusEncoder()
+    client._encoder._encoder = opus
+    ws = FakeWebSocket()
+    frame_bytes = ASR_SAMPLE_RATE * ASR_FRAME_DURATION_MS // 1000 * 2
+    sleep_calls = []
+
+    async def record_sleep(delay):
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(asr_module.asyncio, "sleep", record_sleep)
+    await client._send_audio_realtime(
+        ws, collect_chunks(b"\x00\x00" * (frame_bytes // 2)), _SessionState()
+    )
+
+    requests = decode_audio_requests(ws.messages)
+    assert len(requests) == 2
+    assert requests[-1].frame_state == FrameState.FRAME_STATE_LAST
+    assert len(sleep_calls) >= 1
+    assert all(delay > 0 for delay in sleep_calls)

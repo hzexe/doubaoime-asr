@@ -9,13 +9,13 @@
 ## 已验证的上游依据
 
 - `doubaoime_asr/config.py`：`ASRConfig.sample_rate=16000`、`channels=1`、`frame_duration_ms=20`。
-- `doubaoime_asr/asr.py`：`transcribe_realtime()` 接受 16-bit PCM 异步音频源；`_send_audio_realtime()` 按配置帧长编码 Opus 并发送 SDK 构造的请求；音频源结束后发送 `FinishSession`。
-- `doubaoime_asr/asr.proto`：上游请求/响应是 Protobuf `AsrRequest` / `AsrResponse`，请求方法包括 `StartTask`、`StartSession`、`TaskRequest`、`FinishSession`；响应消息类型在 schema 中包含 `TaskStarted`、`SessionStarted`、`TaskFailed`、`SessionFailed`、`SessionFinished`。
+- `doubaoime_asr/asr.py`：`transcribe_realtime()` 接受 16-bit PCM 异步音频源；`_send_audio_realtime()` 按配置帧长编码 Opus 并发送 SDK 构造的请求；突发到达的缓冲 PCM 会按音频时钟自适应节流，实时到达的麦克风数据不会被重复延迟；音频源结束后发送 `FinishSession`，收到 `SessionFinished` 后发送 `FinishTask`，并等待 `TaskFinished` 确认上游任务已释放。
+- `doubaoime_asr/asr.proto`：上游请求/响应是 Protobuf `AsrRequest` / `AsrResponse`，请求方法包括 `StartTask`、`StartSession`、`TaskRequest`、`FinishSession`、`FinishTask`；响应消息类型包含 `TaskStarted`、`SessionStarted`、`TaskFailed`、`SessionFailed`、`SessionFinished`、`TaskFinished`。
 - `doubaoime_asr/asr.py::_parse_response` 与 `doubaoime_asr/engine.py`：SDK 结果被归一化为 VAD start、partial snapshot、final、session finished、error。SDK 的 partial 是文本快照；没有可验证的 offset/replacement 语义或音频时间戳。
 
 ## 行为状态与取舍
 
-- **已验证的 SDK 行为**：音频输入为 16 kHz mono PCM16；SDK 内部进行 Opus 编码并发送 Protobuf 请求；音频源正常结束后发送 `FinishSession`；Engine adapter 输出 VAD、partial snapshot、final、session-finished 和 error。
+- **已验证的 SDK 行为**：音频输入为 16 kHz mono PCM16；SDK 内部进行 Opus 编码并发送 Protobuf 请求，突发 PCM 输入按帧长节流而实时输入不额外延迟；音频源正常结束后发送 `FinishSession`，收到 `SessionFinished` 后发送 `FinishTask` 并等待 `TaskFinished` 确认释放云端 task；确认超时会作为上游收尾错误报告；上游识别错误或客户端取消已建立的 session 时也会尽力发送 `FinishTask` 并等待确认；Engine adapter 输出 VAD、partial snapshot、final、session-finished 和 error。
 - **本服务定义的私有传输约定**：`session.configure`、`audio.append`、`audio.commit`、`audio.clear`、`session.close` 及 `session.*` / `transcription.*` 服务端事件。它们只存在于本项目客户端与服务端之间，不声称是豆包上游字段或消息。
 - **基于 SDK 生命周期的实现取舍**：每次 `audio.commit` 结束一个音频源并关闭一轮上游 SDK session；下一轮创建新的 SDK session。SDK 没有证明可复用已结束的 session，因此不在 commit 后复用同一个上游流。
 - **未知/不支持**：上游应用层心跳格式、partial 的 offset/correction 语义、音频时间戳和字幕 segment 均没有足够依据；本服务不伪造这些字段。连接保活使用 WebSocket 传输层 ping/pong。
@@ -78,7 +78,7 @@
 - 无效 JSON、未知消息类型、非法 Base64、空 commit、奇数字节 PCM、不支持的采样率/声道/格式及超限 chunk 返回 `protocol.error`；连接保持打开，客户端可修正后继续。
 - 上游/适配层失败返回 `transcription.error`。若 SDK 未提供可确认的错误码，`error` 中不包含自创 code。
 - 客户端断开、`session.close`、`audio.clear` 时取消当前任务并关闭底层异步流；取消不会伪装为普通识别成功。
-- 当前每个 utterance 使用单独上游 session；commit 后结束当前音频源并触发 SDK 的 FinishSession。多轮 commit 由新的 SDK session 承接，不复用已结束的 producer。
+- 当前每个 utterance 使用单独上游 session；commit 后结束当前音频源并触发 SDK 的 `FinishSession`，收到 `SessionFinished` 后发送 `FinishTask`，并等待 `TaskFinished` 确认释放服务端任务与设备并发额度；确认超时会作为收尾错误报告。若客户端取消已建立的 session，SDK 清理路径也会尽力发送 `FinishTask`。多轮 commit 由新的 SDK session 承接，不复用已结束的 producer。
 
 ## 可运行客户端
 

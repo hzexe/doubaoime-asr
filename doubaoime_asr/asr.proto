@@ -3,7 +3,7 @@ syntax = "proto3";
 package asr;
 
 // ASR WebSocket 请求消息
-// 用于 StartTask, StartSession, FinishSession, TaskRequest 等操作
+// 用于 StartTask, StartSession, FinishSession, FinishTask, TaskRequest 等操作
 message AsrRequest {
     // 认证 token (从 Settings API 获取的 app_key)
     string token = 2;
@@ -15,6 +15,7 @@ message AsrRequest {
     // - "StartTask": 启动任务
     // - "StartSession": 启动会话
     // - "FinishSession": 结束会话
+    // - "FinishTask": 释放服务端任务与并发额度
     // - "TaskRequest": 发送音频数据
     string method_name = 5;
 
@@ -50,6 +51,7 @@ message AsrResponse {
     // - "TaskFailed": 任务失败
     // - "SessionFailed": 会话失败
     // - "SessionFinished": 会话结束
+    // - "TaskFinished": 任务结束
     string message_type = 4;
 
     // 状态码
