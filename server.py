@@ -175,16 +175,18 @@ async def transcribe(
 
         from doubaoime_asr.engine import EngineEventType
 
-        result = ""
+        result_parts: list[str] = []
         async with get_scheduler().slot():
             async for event in get_engine().transcribe_file(tmp_path):
                 if event.type is EngineEventType.FINAL:
-                    result = event.text
+                    # 长音频按 VAD 分段输出多个 FINAL 事件，逐段拼接而非覆盖。
+                    result_parts.append(event.text or "")
                 elif event.type is EngineEventType.ERROR:
                     detail = event.error.to_public_dict() if event.error else {
                         "message": "ASR engine failed", "source": "unknown"
                     }
                     raise HTTPException(status_code=502, detail=detail)
+        result = "".join(result_parts)
         if response_format == "text":
             return PlainTextResponse(result)
         return JSONResponse({"text": result})

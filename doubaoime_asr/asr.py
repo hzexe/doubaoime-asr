@@ -28,6 +28,7 @@ class ResponseType(Enum):
     TASK_STARTED = auto()
     SESSION_STARTED = auto()
     SESSION_FINISHED = auto()
+    TASK_FINISHED = auto()
     VAD_START = auto()
     INTERIM_RESULT = auto()
     FINAL_RESULT = auto()
@@ -122,7 +123,55 @@ class _SessionState(BaseModel):
     request_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     final_text: str = ""
     is_finished: bool = False
+    task_started: bool = False
+    session_started: bool = False
+    finish_task_sent: bool = False
+    finish_task_acknowledged: bool = False
+    finish_task_ack_waited: bool = False
     error: Optional[ASRResponse] = None
+
+
+class _ReplayableAudioSource:
+    """Record a live audio iterator so a failed session can be replayed once.
+
+    Recording stops after ``max_bytes`` to keep long microphone sessions bounded;
+    once overflowed or not yet exhausted the source is not considered replayable.
+    """
+
+    def __init__(self, source: AsyncIterator[AudioChunk], max_bytes: int = 25 * 1024 * 1024):
+        self._iterator = source.__aiter__()
+        self._chunks: List[bytes] = []
+        self._recorded_bytes = 0
+        self._max_bytes = max_bytes
+        self._exhausted = False
+        self._overflowed = False
+
+    @property
+    def can_replay(self) -> bool:
+        return self._exhausted and not self._overflowed and bool(self._chunks)
+
+    async def iter_from_start(self) -> AsyncIterator[AudioChunk]:
+        for chunk in self._chunks:
+            yield chunk
+        while not self._exhausted:
+            try:
+                chunk = await self._iterator.__anext__()
+            except StopAsyncIteration:
+                self._exhausted = True
+                break
+            if not self._overflowed:
+                if self._recorded_bytes + len(chunk) > self._max_bytes:
+                    self._overflowed = True
+                    self._chunks.clear()
+                else:
+                    self._recorded_bytes += len(chunk)
+                    self._chunks.append(chunk)
+            yield chunk
+
+    async def aclose(self) -> None:
+        close = getattr(self._iterator, "aclose", None)
+        if close is not None:
+            await close()
 
 
 class DoubaoASR:
@@ -147,15 +196,15 @@ class DoubaoASR:
         :param on_interim: 可选的中间结果回调
         :return: 最终识别文本
         """
-        final_text = ""
+        final_parts: List[str] = []
         async for response in self.transcribe_stream(audio, realtime=realtime):
             if response.type == ResponseType.INTERIM_RESULT and on_interim:
                 on_interim(response.text)
             elif response.type == ResponseType.FINAL_RESULT:
-                final_text = response.text
+                final_parts.append(response.text or "")
             elif response.type == ResponseType.ERROR:
                 raise ASRError(response.error_msg, response)
-        return final_text
+        return "".join(final_parts)
     
     async def transcribe_stream(self, audio: Union[str, Path, bytes], *, realtime: bool = False) -> AsyncIterator[ASRResponse]:
         """
@@ -164,6 +213,9 @@ class DoubaoASR:
         :param audio: 音频文件路径或 PCM 字节数据
         :param realtime: 是否按实时速度发送
         :return: ASR 响应流，包括中间结果和最终结果
+
+        若上游在产出 FINAL_RESULT 之前返回可重试的瞬时错误（例如网关的
+        ``service discovery failure``），会用新的上游连接重新发送整段音频。
         """
         if isinstance(audio, (str, Path)):
             pcm_data = self._encoder.convert_audio_to_pcm(
@@ -173,6 +225,38 @@ class DoubaoASR:
             pcm_data = audio
 
         opus_frames = self._encoder.pcm_to_opus_frames(pcm_data)
+        attempts = max(1, int(self.config.max_attempts))
+        for attempt in range(attempts):
+            surfaced_output = False
+            retry_needed = False
+            stream = self._transcribe_stream_once(opus_frames, realtime=realtime)
+            try:
+                async for resp in stream:
+                    if (
+                        resp.type == ResponseType.ERROR
+                        and not surfaced_output
+                        and attempt + 1 < attempts
+                        and _is_transient_upstream_error(resp)
+                    ):
+                        retry_needed = True
+                        break
+                    if resp.type not in (
+                        ResponseType.TASK_STARTED,
+                        ResponseType.SESSION_STARTED,
+                        ResponseType.HEARTBEAT,
+                        ResponseType.ERROR,
+                    ):
+                        surfaced_output = True
+                    yield resp
+            finally:
+                await stream.aclose()
+            if not retry_needed:
+                return
+            await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
+
+    async def _transcribe_stream_once(
+        self, opus_frames: List[bytes], *, realtime: bool = False
+    ) -> AsyncIterator[ASRResponse]:
         state = _SessionState()
 
         try:
@@ -182,8 +266,12 @@ class DoubaoASR:
                 open_timeout=self.config.connect_timeout,
             ) as ws:
                 # 初始化会话
-                async for resp in self._initialize_session(ws, state):
-                    yield resp
+                try:
+                    async for resp in self._initialize_session(ws, state):
+                        yield resp
+                except BaseException:
+                    await self._finish_task_if_needed(ws, state)
+                    raise
 
                 # 响应队列
                 response_queue: asyncio.Queue[Optional[ASRResponse]] = asyncio.Queue()
@@ -216,9 +304,14 @@ class DoubaoASR:
                                 break
 
                         except asyncio.TimeoutError:
+                            if not send_task.done():
+                                continue
                             break
 
-                    await send_task
+                    if not send_task.done():
+                        send_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await send_task
                 finally:
                     send_task.cancel()
                     recv_task.cancel()
@@ -226,6 +319,7 @@ class DoubaoASR:
                         await send_task
                     with contextlib.suppress(asyncio.CancelledError):
                         await recv_task
+                    await self._finish_task_if_needed(ws, state)
 
         except websockets.exceptions.WebSocketException as e:
             raise ASRError(f"WebSocket 错误: {e}") from e
@@ -242,7 +336,48 @@ class DoubaoASR:
             - 采样率和声道数应与 config 中配置一致
             - 迭代器结束时会自动发送 FinishSession
         :return: ASR 响应流
+
+        若音频源已经完整读取、尚未产出 FINAL_RESULT 时上游返回可重试的瞬时错误
+        （如 ``service discovery failure``），会使用已录下的 PCM 以新连接重试。
         """
+        source = _ReplayableAudioSource(audio_source)
+        attempts = max(1, int(self.config.max_attempts))
+        try:
+            for attempt in range(attempts):
+                surfaced_output = False
+                retry_needed = False
+                stream = self._transcribe_realtime_once(source.iter_from_start())
+                try:
+                    async for resp in stream:
+                        if (
+                            resp.type == ResponseType.ERROR
+                            and not surfaced_output
+                            and attempt + 1 < attempts
+                            and source.can_replay
+                            and _is_transient_upstream_error(resp)
+                        ):
+                            retry_needed = True
+                            break
+                        if resp.type not in (
+                            ResponseType.TASK_STARTED,
+                            ResponseType.SESSION_STARTED,
+                            ResponseType.HEARTBEAT,
+                            ResponseType.ERROR,
+                        ):
+                            surfaced_output = True
+                        yield resp
+                finally:
+                    await stream.aclose()
+                if not retry_needed:
+                    return
+                await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
+        finally:
+            await source.aclose()
+
+    async def _transcribe_realtime_once(
+        self,
+        audio_source: AsyncIterator[AudioChunk],
+    ) -> AsyncIterator[ASRResponse]:
         state = _SessionState()
 
         try:
@@ -252,8 +387,12 @@ class DoubaoASR:
                 open_timeout=self.config.connect_timeout,
             ) as ws:
                 # 初始化会话
-                async for resp in self._initialize_session(ws, state):
-                    yield resp
+                try:
+                    async for resp in self._initialize_session(ws, state):
+                        yield resp
+                except BaseException:
+                    await self._finish_task_if_needed(ws, state)
+                    raise
 
                 # 响应队列
                 response_queue: asyncio.Queue[Optional[ASRResponse]] = asyncio.Queue()
@@ -293,6 +432,7 @@ class DoubaoASR:
                         await send_task
                     with contextlib.suppress(asyncio.CancelledError):
                         await recv_task
+                    await self._finish_task_if_needed(ws, state)
         except websockets.exceptions.WebSocketException as e:
             raise ASRError(f"WebSocket 错误: {e}") from e
 
@@ -302,17 +442,42 @@ class DoubaoASR:
         audio_source: AsyncIterator[AudioChunk],
         state: _SessionState,
     ):
-        """
-        从异步迭代器读取 PCM 数据并实时发送
-        """
-        timestamp_ms = int(time.time() * 1000)
+        """Encode PCM chunks and pace burst input to the configured audio clock."""
         frame_index = 0
         pcm_buffer = b""
+        loop = asyncio.get_running_loop()
+        stream_started_at: float | None = None
+        timestamp_ms = 0
 
         samples_per_frame = (
             self.config.sample_rate * self.config.frame_duration_ms // 1000
         )
         bytes_per_frame = samples_per_frame * 2  # 16-bit
+        frame_interval = self.config.frame_duration_ms / 1000.0
+
+        async def send_frame(pcm_frame: bytes, frame_state: FrameState) -> None:
+            nonlocal frame_index, stream_started_at, timestamp_ms
+            if stream_started_at is None:
+                stream_started_at = loop.time()
+                timestamp_ms = int(time.time() * 1000)
+
+            # Microphone sources naturally arrive in real time. If a client or
+            # scheduler replays buffered PCM in a burst, pace frames against the
+            # audio clock instead of overwhelming the upstream ASR service.
+            target_send_at = stream_started_at + frame_index * frame_interval
+            delay = target_send_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            opus_frame = self._encoder.encoder.encode(pcm_frame, samples_per_frame)
+            msg = _build_asr_request(
+                opus_frame,
+                state.request_id,
+                frame_state,
+                timestamp_ms + frame_index * self.config.frame_duration_ms,
+            )
+            await ws.send(msg)
+            frame_index += 1
 
         async for chunk in audio_source:
             if state.is_finished:
@@ -321,63 +486,65 @@ class DoubaoASR:
                 raise ValueError("PCM16 audio chunks must contain an even number of bytes")
 
             pcm_buffer += chunk
-
-            # 当缓冲区有足够数据时，编码并发送
-            while len(pcm_buffer) >= bytes_per_frame:
+            while len(pcm_buffer) >= bytes_per_frame and not state.is_finished:
                 pcm_frame = pcm_buffer[:bytes_per_frame]
                 pcm_buffer = pcm_buffer[bytes_per_frame:]
-
-                # 编码为 Opus
-                opus_frame = self._encoder.encoder.encode(pcm_frame, samples_per_frame)
-
-                # 确定帧状态（实时模式下不知道最后一帧，使用 FIRST/MIDDLE）
-                if frame_index == 0:
-                    frame_state = FrameState.FRAME_STATE_FIRST
-                else:
-                    frame_state = FrameState.FRAME_STATE_MIDDLE
-
-                msg = _build_asr_request(
-                    opus_frame,
-                    state.request_id,
-                    frame_state,
-                    timestamp_ms + frame_index * self.config.frame_duration_ms,
+                frame_state = (
+                    FrameState.FRAME_STATE_FIRST
+                    if frame_index == 0
+                    else FrameState.FRAME_STATE_MIDDLE
                 )
-                await ws.send(msg)
-                frame_index += 1
+                await send_frame(pcm_frame, frame_state)
 
-        # 迭代器结束，处理剩余数据
         if pcm_buffer and not state.is_finished:
-            # 补零到完整帧
-            if len(pcm_buffer) < bytes_per_frame:
-                pcm_buffer += b"\x00" * (bytes_per_frame - len(pcm_buffer))
-
-            opus_frame = self._encoder.encoder.encode(pcm_buffer, samples_per_frame)
-
-            msg = _build_asr_request(
-                opus_frame,
-                state.request_id,
-                FrameState.FRAME_STATE_LAST,
-                timestamp_ms + frame_index * self.config.frame_duration_ms,
-            )
-            await ws.send(msg)
+            # Pad a short tail to one complete Opus frame.
+            pcm_buffer += b"\x00" * (bytes_per_frame - len(pcm_buffer))
+            await send_frame(pcm_buffer, FrameState.FRAME_STATE_LAST)
         elif frame_index > 0 and not state.is_finished:
-            # 没有剩余数据，但需要发送一个 LAST 帧标记
-            # 发送一个空的 LAST 帧（静音）
-            silent_frame = b"\x00" * bytes_per_frame
-            opus_frame = self._encoder.encoder.encode(silent_frame, samples_per_frame)
-
-            msg = _build_asr_request(
-                opus_frame,
-                state.request_id,
-                FrameState.FRAME_STATE_LAST,
-                timestamp_ms + frame_index * self.config.frame_duration_ms,
+            # Mark an exact frame boundary with one terminal silence frame.
+            await send_frame(
+                b"\x00" * bytes_per_frame, FrameState.FRAME_STATE_LAST
             )
-            await ws.send(msg)
 
-        # FinishSession
         if not state.is_finished:
             await ws.send(_build_finish_session(state.request_id, self.config.get_token()))
-    
+
+    async def _finish_task_if_needed(
+        self, ws: ClientConnection, state: _SessionState, *, wait_for_ack: bool = True
+    ) -> bool:
+        """Best-effort release of an upstream task; never masks recognition results."""
+        if not (state.task_started or state.session_started):
+            return True
+        if not state.finish_task_sent:
+            try:
+                await ws.send(_build_finish_task(state.request_id, self.config.get_token()))
+            except Exception:
+                # The peer may already have closed; cleanup must not mask the original result.
+                return False
+            state.finish_task_sent = True
+
+        if state.finish_task_acknowledged:
+            return True
+        if not wait_for_ack:
+            state.finish_task_ack_waited = True
+            return True
+        if state.finish_task_ack_waited:
+            return False
+
+        state.finish_task_ack_waited = True
+        timeout = min(float(self.config.recv_timeout), 2.0)
+        try:
+            while True:
+                response = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                parsed = _parse_response(response)
+                if parsed.type == ResponseType.TASK_FINISHED:
+                    state.finish_task_acknowledged = True
+                    return True
+                if parsed.type == ResponseType.ERROR:
+                    return False
+        except Exception:
+            return False
+
     async def _initialize_session(self, ws: ClientConnection, state: _SessionState) -> AsyncIterator[ASRResponse]:
         """
         初始化 ASR 会话
@@ -390,6 +557,7 @@ class DoubaoASR:
         parsed = _parse_response(resp)
         if parsed.type == ResponseType.ERROR:
             raise ASRError(f'StartTask 失败：{parsed.error_msg}', parsed)
+        state.task_started = True
         yield parsed
 
         # StartSession
@@ -400,6 +568,7 @@ class DoubaoASR:
         parsed = _parse_response(resp)
         if parsed.type == ResponseType.ERROR:
             raise ASRError(f'StartSession 失败：{parsed.error_msg}', parsed)
+        state.session_started = True
         yield parsed
 
     async def _send_audio(
@@ -448,32 +617,78 @@ class DoubaoASR:
     ):
         """
         接受响应并放入队列
+
+        上游会在 VAD 边界输出多段 FINAL_RESULT（每段文本互不包含），
+        并在最后给出 SessionFinished。收到 SessionFinished 后发送 FinishTask
+        释放云端 task；短时间等待 TaskFinished 确认，但不会因缺少确认而丢弃
+        已完成的识别结果，也不会吞掉期间到达的 FINAL_RESULT。
         """
+        pending_session_finished: Optional[ASRResponse] = None
+        waiting_task_finished = False
+        ack_timeout = min(float(self.config.recv_timeout), 2.0)
         try:
             while not state.is_finished:
-                response = await ws.recv()
+                if waiting_task_finished:
+                    try:
+                        response = await asyncio.wait_for(ws.recv(), timeout=ack_timeout)
+                    except asyncio.TimeoutError:
+                        # 识别已完成、FinishTask 已尽力发出；确认缺失不等同于识别失败。
+                        state.is_finished = True
+                        state.finish_task_ack_waited = True
+                        break
+                else:
+                    response = await ws.recv()
                 resp = _parse_response(response)
 
                 if resp.type == ResponseType.ERROR:
                     state.error = resp
+                    await self._finish_task_if_needed(ws, state, wait_for_ack=False)
                     state.is_finished = True
                     await queue.put(resp)
                     break
                 elif resp.type == ResponseType.HEARTBEAT:
                     # 心跳包也放入队列，用于重置超时计时器
                     await queue.put(resp)
-                elif resp.type == ResponseType.SESSION_FINISHED:
-                    state.is_finished = True
-                    await queue.put(resp)
-                    break
                 elif resp.type == ResponseType.FINAL_RESULT:
-                    state.final_text = resp.text
+                    # 每段 VAD 结果独立累加；每个事件仍作为一段 final 透传给调用方。
+                    state.final_text += resp.text or ""
                     await queue.put(resp)
+                elif resp.type == ResponseType.SESSION_FINISHED:
+                    # FinishSession only closes the utterance. The upstream task
+                    # must also be explicitly released or it can retain a device
+                    # concurrency slot until server-side timeout cleanup.
+                    if not state.finish_task_sent:
+                        await self._finish_task_if_needed(ws, state, wait_for_ack=False)
+                    if pending_session_finished is None:
+                        pending_session_finished = resp
+                    waiting_task_finished = True
+                elif resp.type == ResponseType.TASK_FINISHED:
+                    state.finish_task_acknowledged = True
+                    state.finish_task_ack_waited = True
+                    state.is_finished = True
+                    await queue.put(
+                        pending_session_finished
+                        or ASRResponse(type=ResponseType.SESSION_FINISHED)
+                    )
+                    break
                 else:
                     await queue.put(resp)
 
+            if (
+                pending_session_finished is not None
+                and not state.finish_task_acknowledged
+                and state.error is None
+            ):
+                # TaskFinished 确认超时：仍报告会话已完成，结果不受影响。
+                await queue.put(pending_session_finished)
         except websockets.exceptions.ConnectionClosed:
             state.is_finished = True
+            if (
+                pending_session_finished is not None
+                and not state.finish_task_acknowledged
+                and state.error is None
+            ):
+                await queue.put(pending_session_finished)
         finally:
             # 结束信号
             await queue.put(None)
@@ -507,6 +722,16 @@ def _build_finish_session(request_id: str, token: str) -> bytes:
     request.token = token
     request.service_name = "ASR"
     request.method_name = "FinishSession"
+    request.request_id = request_id
+    return request.SerializeToString()
+
+
+def _build_finish_task(request_id: str, token: str) -> bytes:
+    """Build FinishTask to release the server-side ASR task and quota."""
+    request = AsrRequest()
+    request.token = token
+    request.service_name = "ASR"
+    request.method_name = "FinishTask"
     request.request_id = request_id
     return request.SerializeToString()
 
@@ -611,6 +836,9 @@ def _parse_response(data: bytes) -> ASRResponse:
     if message_type == "SessionFinished":
         return ASRResponse(type=ResponseType.SESSION_FINISHED)
 
+    if message_type == "TaskFinished":
+        return ASRResponse(type=ResponseType.TASK_FINISHED)
+
     if message_type in ("TaskFailed", "SessionFailed"):
         return ASRResponse(type=ResponseType.ERROR, error_msg=status_message)
 
@@ -652,19 +880,28 @@ def _parse_response(data: bytes) -> ASRResponse:
         )
 
     # 解析识别结果
+    # 主文本取 results[0]（带标点/格式化的主结果）。两遍/三遍识别时后续
+    # results 可能是未格式化的备选流文本，不能用它覆盖主文本（与参考实现一致）。
     text = ""
+    if results_raw and isinstance(results_raw[0], dict):
+        text = results_raw[0].get("text") or ""
+    if not text:
+        for r in results_raw:
+            if isinstance(r, dict) and r.get("text"):
+                text = r["text"]
+                break
     is_interim = True
     vad_finished = False
     nonstream_result = False
 
     for r in results_raw:
-        if r.get("text"):
-            text = r.get("text")
+        if not isinstance(r, dict):
+            continue
         if r.get("is_interim") is False:
             is_interim = False
         if r.get("is_vad_finished"):
             vad_finished = True
-        if r.get("extra", {}).get("nonstream_result"):
+        if (r.get("extra") or {}).get("nonstream_result"):
             nonstream_result = True
 
     # 最终结果
@@ -688,6 +925,17 @@ def _parse_response(data: bytes) -> ASRResponse:
         results=parsed_results,
         extra=parsed_extra,
     )
+
+
+# 网关在后端 RPC 阶段偶发返回的瞬时错误：同一段音频用新连接重试即可恢复。
+_TRANSIENT_UPSTREAM_ERROR_HINTS = ("service discovery failure",)
+
+
+def _is_transient_upstream_error(response: ASRResponse) -> bool:
+    if response.type != ResponseType.ERROR:
+        return False
+    message = (response.error_msg or "").lower()
+    return any(hint in message for hint in _TRANSIENT_UPSTREAM_ERROR_HINTS)
 
 
 # =============
