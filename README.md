@@ -216,8 +216,11 @@ docker compose up -d
 | `MAX_WS_UTTERANCE_BYTES` | `26214400` | WebSocket 单轮音频大小上限（字节） |
 | `AUDIO_IDLE_TIMEOUT_SECONDS` | `30` | WebSocket 音频源等待后续 chunk 的空闲超时 |
 | `WS_IDLE_TIMEOUT_SECONDS` | `120` | WebSocket 连接空闲超时 |
+| `ASR_MAX_CONCURRENCY` | `1` | 当前进程同时运行的 ASR 任务上限 |
+| `ASR_MAX_QUEUE` | `32` | FIFO 等待队列容量；`0` 表示不排队 |
+| `ASR_QUEUE_TIMEOUT_SECONDS` | `30` | 排队等待执行槽的超时 |
 
-> 凭据文件会在首次请求时自动生成（自动注册虚拟设备），挂载 `./data:/data` 可以持久化凭据避免重复注册。
+> 凭据文件会在首次请求时自动生成（自动注册虚拟设备），挂载 `./data:/data` 可以持久化凭据避免重复注册。内部 ASR 调度为单进程 FIFO 队列，具体并发、排队和多 worker 限制见 [内部任务调度说明](docs/task-scheduler.md)。
 
 ### 手动运行（不用 Docker）
 

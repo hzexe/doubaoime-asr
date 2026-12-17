@@ -12,10 +12,12 @@ import binascii
 import json
 import os
 import uuid
+import tempfile
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from doubaoime_asr.constants import ASR_CHANNELS, ASR_SAMPLE_RATE
+from doubaoime_asr.scheduler import SchedulerQueueFull, SchedulerQueueTimeout, TaskScheduler
 from fastapi import WebSocket, WebSocketDisconnect
 
 MAX_WS_CHUNK_BYTES = int(os.environ.get("MAX_WS_CHUNK_BYTES", str(64 * 1024)))
@@ -49,8 +51,11 @@ async def handle_realtime_asr(
     *,
     configured_api_key: str,
     query_api_key: str | None = None,
+    scheduler: TaskScheduler | None = None,
 ) -> None:
     """Serve one client connection; each commit owns one upstream SDK session."""
+    scheduler = scheduler or TaskScheduler()
+
     key = query_api_key
     if not key:
         authorization = ws.headers.get("authorization", "")
@@ -112,8 +117,57 @@ async def handle_realtime_asr(
 
         failed = False
         terminal_seen = False
+        source_finished = False
+        acquired = False
+        spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+b")
+        acquire_task = asyncio.create_task(scheduler.acquire())
+
+        async def discard_until_commit() -> None:
+            if source_finished:
+                return
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(
+                        source_queue.get(), timeout=AUDIO_IDLE_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    return
+                if chunk is None:
+                    return
+
+        async def buffered_audio_source() -> AsyncIterator[bytes]:
+            spool.seek(0)
+            while chunk := spool.read(MAX_WS_CHUNK_BYTES):
+                yield chunk
+            if not source_finished:
+                async for chunk in audio_source(source_queue):
+                    yield chunk
+
         try:
-            async for event in engine_factory().transcribe_stream(audio_source(source_queue)):
+            loop = asyncio.get_running_loop()
+            last_audio_at = loop.time()
+            # While waiting for a global slot, drain the bounded WS queue into a
+            # spooled file. This keeps reading the socket so audio.commit can arrive
+            # and avoids deadlocking the producer behind a full queue.
+            while not acquire_task.done():
+                remaining = AUDIO_IDLE_TIMEOUT_SECONDS - (loop.time() - last_audio_at)
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for more audio or audio.commit")
+                try:
+                    chunk = await asyncio.wait_for(
+                        source_queue.get(), timeout=min(remaining, 0.1)
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                if chunk is None:
+                    source_finished = True
+                    break
+                spool.write(chunk)
+                last_audio_at = loop.time()
+
+            await acquire_task
+            acquired = True
+            async for event in engine_factory().transcribe_stream(buffered_audio_source()):
                 if event.type is EngineEventType.VAD_START:
                     await _send(
                         ws, "transcription.speech_started",
@@ -159,6 +213,14 @@ async def handle_realtime_asr(
                         "source": "unknown",
                     },
                 )
+        except (SchedulerQueueFull, SchedulerQueueTimeout) as exc:
+            failed = True
+            await _send(
+                ws, "transcription.error",
+                session_id=session_id, utterance_id=current_utterance_id,
+                error={"message": str(exc), "source": "scheduler"},
+            )
+            await discard_until_commit()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -179,6 +241,17 @@ async def handle_realtime_asr(
                 )
             except Exception:
                 pass
+        finally:
+            if not acquire_task.done():
+                acquire_task.cancel()
+            try:
+                await acquire_task
+                acquired = True
+            except (asyncio.CancelledError, SchedulerQueueFull, SchedulerQueueTimeout):
+                pass
+            if acquired:
+                await scheduler.release()
+            spool.close()
         return not failed
 
     async def append_audio(chunk: bytes) -> None:

@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import uvicorn
 from doubaoime_asr.websocket_api import handle_realtime_asr
+from doubaoime_asr.scheduler import SchedulerQueueFull, SchedulerQueueTimeout, TaskScheduler
 
 app = FastAPI(title="Doubao IME ASR")
 
@@ -32,6 +33,9 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+ASR_MAX_CONCURRENCY = int(os.environ.get("ASR_MAX_CONCURRENCY", "1"))
+ASR_MAX_QUEUE = int(os.environ.get("ASR_MAX_QUEUE", "32"))
+ASR_QUEUE_TIMEOUT_SECONDS = float(os.environ.get("ASR_QUEUE_TIMEOUT_SECONDS", "30"))
 security = HTTPBearer(auto_error=False)
 
 
@@ -47,6 +51,7 @@ def verify_key(credentials: HTTPAuthorizationCredentials = Security(security)):
 
 
 _engine = None
+_scheduler = None
 
 
 def get_engine():
@@ -57,6 +62,18 @@ def get_engine():
 
         _engine = create_engine(credential_path=CREDENTIAL_PATH)
     return _engine
+
+
+def get_scheduler() -> TaskScheduler:
+    """获取当前进程共享的 FIFO ASR 调度器。"""
+    global _scheduler
+    if _scheduler is None:
+        _scheduler = TaskScheduler(
+            max_concurrency=ASR_MAX_CONCURRENCY,
+            max_queue=ASR_MAX_QUEUE,
+            queue_timeout_seconds=ASR_QUEUE_TIMEOUT_SECONDS,
+        )
+    return _scheduler
 
 
 
@@ -159,20 +176,24 @@ async def transcribe(
         from doubaoime_asr.engine import EngineEventType
 
         result = ""
-        async for event in get_engine().transcribe_file(tmp_path):
-            if event.type is EngineEventType.FINAL:
-                result = event.text
-            elif event.type is EngineEventType.ERROR:
-                detail = event.error.to_public_dict() if event.error else {
-                    "message": "ASR engine failed", "source": "unknown"
-                }
-                raise HTTPException(status_code=502, detail=detail)
-
+        async with get_scheduler().slot():
+            async for event in get_engine().transcribe_file(tmp_path):
+                if event.type is EngineEventType.FINAL:
+                    result = event.text
+                elif event.type is EngineEventType.ERROR:
+                    detail = event.error.to_public_dict() if event.error else {
+                        "message": "ASR engine failed", "source": "unknown"
+                    }
+                    raise HTTPException(status_code=502, detail=detail)
         if response_format == "text":
             return PlainTextResponse(result)
         return JSONResponse({"text": result})
     except HTTPException:
         raise
+    except (SchedulerQueueFull, SchedulerQueueTimeout) as exc:
+        raise HTTPException(
+            status_code=503, detail=str(exc), headers={"Retry-After": "1"}
+        ) from exc
     except Exception:
         raise HTTPException(status_code=502, detail="ASR engine request failed")
     finally:
@@ -185,7 +206,8 @@ async def transcribe(
 async def realtime_asr(ws: WebSocket, api_key: str | None = Query(default=None)):
     """Serve the project-owned PCM streaming protocol; see docs/realtime-websocket.md."""
     await handle_realtime_asr(
-        ws, get_engine, configured_api_key=API_KEY, query_api_key=api_key
+        ws, get_engine, configured_api_key=API_KEY, query_api_key=api_key,
+        scheduler=get_scheduler(),
     )
 
 
