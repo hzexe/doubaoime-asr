@@ -37,8 +37,16 @@ sudo pacman -S opus
 brew install opus
 ```
 
-## 快速开始
+Windows x64（conda-forge 预编译二进制，无需本机编译）：
 
+```powershell
+conda install -c conda-forge libopus
+$env:PATH="$env:CONDA_PREFIX\Library\bin;$env:PATH"
+```
+
+Windows 用户也可直接下载 conda-forge 的 `win-64` 包，提取 `Library/bin/opus.dll` 并将 DLL 所在目录加入 `PATH`。`opuslib` 是通过 ctypes 加载该 DLL 的 Python 封装；安装 Python 封装不需要本机编译 libopus C 库。
+
+## 快速开始
 ### 基本用法
 
 ```python

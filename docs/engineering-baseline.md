@@ -1,6 +1,6 @@
 # 工程基线
 
-> 状态：2026-12-17 静态基线；尚未完成真实豆包账号/音频端到端验证。本文区分仓库中可直接验证的事实与仍待确认的外部行为。
+> 状态：2026-12-17；已在 Windows x64 / Python 3.14.9 环境完成设备注册、ASR Token 获取、libopus 1.6.1 DLL 编码及中文 WAV→WebSocket→最终文本的端到端 smoke test（识别结果：`你好，这是豆包语音识别联调测试。`）。这仅证明本次环境和时点可用，不代表官方 API 或持续可用性。
 
 ## 1. 项目与运行入口
 
@@ -29,10 +29,9 @@ python -m venv .venv
 python -m pip install -e ".[dev,server]"
 ```
 
-系统还需可被 `opuslib` 找到的 Opus 动态库。Debian/Ubuntu：`sudo apt-get install libopus0`；macOS：`brew install opus`；Windows 请安装与 Python 架构匹配的 libopus，并确保 DLL 在进程搜索路径中。
+系统还需可被 `opuslib` 找到的 Opus 动态库。Debian/Ubuntu：`sudo apt-get install libopus0`；macOS：`brew install opus`；Windows x64 优先使用 conda-forge 的 `libopus 1.6.1` 预编译包（[下载包](https://conda.anaconda.org/conda-forge/win-64/libopus-1.6.1-h6a83c73_1.conda)），提取 `Library/bin/opus.dll` 并将该目录加入 `PATH`。本机验证的 DLL SHA256：`39b603e3d9594748f9d08ebd3f5b5afb2b4976181f9162497487aafa26d54805`；包 MD5：`4879aae1cb275721f9f9429db296b250`。`opuslib` 是 ctypes Python 封装，PyPI 3.0.1 发行物为 sdist；安装该 Python 包可能触发 setuptools 构建 wheel，但不会编译 libopus C 库。
 
 复制配置并编辑密钥：
-
 ```bash
 cp .env.example .env
 python server.py
@@ -92,5 +91,6 @@ docker compose logs -f doubaoime-asr
 ## 7. 已知限制与后续
 
 - 当前健康探针只表示应用存活/路由就绪，不表示豆包上游可达。
-- 当前真实 ASR 测试依赖有效设备注册/凭据及可用上游；无凭据环境只能运行离线单元测试。
+- 本机已完成真实设备注册、ASR Token 获取及中文音频 WebSocket ASR smoke test；其他环境仍需验证其网络/代理、设备注册和上游服务可用性。
+- Windows 若 WebSocket 库从系统代理读取到不支持的 `socks://` URI，且豆包域名可直连，可将 `frontier-audio-ime-ws.doubao.com,.doubao.com` 加入用户级 `NO_PROXY`；本机已验证该域名直连可用。
 - API 兼容范围、WS 协议字段、采样率/多轮会话语义和错误映射分别由后续 Issue 明确，本文不宣称尚未实现的兼容能力。
