@@ -227,11 +227,13 @@ docker compose up -d
 ```bash
 pip install doubaoime-asr[server]
 
-export API_KEY="your-api-key"
-export CREDENTIAL_PATH="./credentials.json"
+cp .env.example .env
+# 编辑 .env，将 API_KEY 替换为随机长密钥
 
 python server.py
 ```
+
+`server.py` 会自动读取项目根目录的 `.env`，与 Docker Compose 的 `env_file` 行为一致。也可以用 `export` 或 IDE 运行配置注入环境变量；已存在的进程变量优先于 `.env`，不会被覆盖。
 
 ### 接口说明
 

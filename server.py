@@ -21,11 +21,17 @@ from fastapi import (
 )
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from dotenv import load_dotenv
 import uvicorn
 from doubaoime_asr.websocket_api import handle_realtime_asr
 from doubaoime_asr.scheduler import SchedulerQueueFull, SchedulerQueueTimeout, TaskScheduler
 
 app = FastAPI(title="Doubao IME ASR")
+
+# 与 Docker Compose 的 env_file 行为保持一致：本地运行也会读取项目根目录的
+# .env。已存在的进程环境变量优先级更高（load_dotenv 默认不覆盖），因此容器
+# 注入的 env_file 值和 shell/IDE 显式设置的变量不会被 .env 改写。
+load_dotenv()
 
 API_KEY = os.environ.get("API_KEY", "")
 CREDENTIAL_PATH = os.environ.get("CREDENTIAL_PATH", "./credentials.json")

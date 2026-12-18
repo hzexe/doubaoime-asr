@@ -32,6 +32,19 @@ def test_environment_example_documents_all_server_settings():
     assert "change-me" in example
 
 
+def test_server_extra_declares_python_dotenv():
+    metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    server_deps = metadata["project"]["optional-dependencies"]["server"]
+    assert any(dep.startswith("python-dotenv") for dep in server_deps)
+
+
+def test_server_loads_dotenv_before_reading_settings():
+    source = (ROOT / "server.py").read_text(encoding="utf-8")
+    assert "from dotenv import load_dotenv" in source
+    load_call = source.index("load_dotenv()")
+    assert load_call < source.index('os.environ.get("HOST"')
+
+
 def test_container_has_persistent_credentials_and_healthcheck():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")

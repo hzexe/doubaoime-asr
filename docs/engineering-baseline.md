@@ -37,7 +37,7 @@ cp .env.example .env
 python server.py
 ```
 
-`server.py` 当前直接读取进程环境变量，不会自动加载 `.env` 文件；本地运行前需由 shell/IDE 注入变量。Docker Compose 的 `env_file` 会加载 `.env`。
+`server.py` 启动时会调用 `python-dotenv` 的 `load_dotenv()` 读取 `.env`，因此本地运行和 Docker Compose（`env_file: .env`）的配置来源一致：都来自 `.env`。已存在的进程环境变量优先级更高，不会被 `.env` 覆盖，所以 shell/IDE 显式设置的变量或容器注入的 `env_file` 值始终生效。
 
 ### Docker Compose
 
