@@ -102,6 +102,7 @@ class ASRResponse:
     vad_finished: bool = False
     packet_number: int = -1
     error_msg: str = ""
+    status_code: Optional[int] = None
     raw_json: Optional[dict] = None
     results: List[ASRResult] = field(default_factory=list)
     extra: Optional[ASRExtra] = None
@@ -132,10 +133,13 @@ class _SessionState(BaseModel):
 
 
 class _ReplayableAudioSource:
-    """Record a live audio iterator so a failed session can be replayed once.
+    """Record a live audio iterator so a failed session can be replayed.
 
     Recording stops after ``max_bytes`` to keep long microphone sessions bounded;
-    once overflowed or not yet exhausted the source is not considered replayable.
+    once overflowed the source is not replayable. A session that fails before
+    the source is exhausted can be drained (waiting for the client to finish /
+    commit) so the recorded prefix plus remaining chunks become one complete
+    replayable utterance.
     """
 
     def __init__(self, source: AsyncIterator[AudioChunk], max_bytes: int = 25 * 1024 * 1024):
@@ -150,6 +154,43 @@ class _ReplayableAudioSource:
     def can_replay(self) -> bool:
         return self._exhausted and not self._overflowed and bool(self._chunks)
 
+    @property
+    def overflowed(self) -> bool:
+        return self._overflowed
+
+    def _record(self, chunk: AudioChunk) -> None:
+        if self._overflowed:
+            return
+        if self._recorded_bytes + len(chunk) > self._max_bytes:
+            self._overflowed = True
+            self._chunks.clear()
+            return
+        self._recorded_bytes += len(chunk)
+        self._chunks.append(chunk)
+
+    async def drain(self, timeout: Optional[float] = None) -> bool:
+        """Consume remaining chunks until the source ends or ``timeout`` expires.
+
+        Returns True when the source is exhausted and replayable afterwards.
+        """
+        async def consume() -> None:
+            while not self._exhausted and not self._overflowed:
+                try:
+                    chunk = await self._iterator.__anext__()
+                except StopAsyncIteration:
+                    self._exhausted = True
+                    break
+                self._record(chunk)
+
+        try:
+            if timeout is None:
+                await consume()
+            else:
+                await asyncio.wait_for(consume(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        return self.can_replay
+
     async def iter_from_start(self) -> AsyncIterator[AudioChunk]:
         for chunk in self._chunks:
             yield chunk
@@ -159,13 +200,7 @@ class _ReplayableAudioSource:
             except StopAsyncIteration:
                 self._exhausted = True
                 break
-            if not self._overflowed:
-                if self._recorded_bytes + len(chunk) > self._max_bytes:
-                    self._overflowed = True
-                    self._chunks.clear()
-                else:
-                    self._recorded_bytes += len(chunk)
-                    self._chunks.append(chunk)
+            self._record(chunk)
             yield chunk
 
     async def aclose(self) -> None:
@@ -228,7 +263,7 @@ class DoubaoASR:
         attempts = max(1, int(self.config.max_attempts))
         for attempt in range(attempts):
             surfaced_output = False
-            retry_needed = False
+            retry_response: Optional[ASRResponse] = None
             stream = self._transcribe_stream_once(opus_frames, realtime=realtime)
             try:
                 async for resp in stream:
@@ -236,21 +271,29 @@ class DoubaoASR:
                         resp.type == ResponseType.ERROR
                         and not surfaced_output
                         and attempt + 1 < attempts
-                        and _is_transient_upstream_error(resp)
+                        and is_transient_upstream_error(resp)
                     ):
-                        retry_needed = True
+                        retry_response = resp
                         break
-                    if resp.type not in (
-                        ResponseType.TASK_STARTED,
-                        ResponseType.SESSION_STARTED,
-                        ResponseType.HEARTBEAT,
-                        ResponseType.ERROR,
-                    ):
+                    if resp.type not in _NON_SURFACED_RESPONSE_TYPES:
                         surfaced_output = True
                     yield resp
+            except ASRError as exc:
+                # 会话初始化（StartTask / StartSession）失败走异常路径，
+                # 同样纳入瞬时错误重试判定。
+                if (
+                    not surfaced_output
+                    and attempt + 1 < attempts
+                    and is_transient_asr_error(exc)
+                ):
+                    retry_response = exc.response or ASRResponse(
+                        type=ResponseType.ERROR, error_msg=str(exc)
+                    )
+                else:
+                    raise
             finally:
                 await stream.aclose()
-            if not retry_needed:
+            if retry_response is None:
                 return
             await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
 
@@ -345,7 +388,7 @@ class DoubaoASR:
         try:
             for attempt in range(attempts):
                 surfaced_output = False
-                retry_needed = False
+                retry_response: Optional[ASRResponse] = None
                 stream = self._transcribe_realtime_once(source.iter_from_start())
                 try:
                     async for resp in stream:
@@ -353,23 +396,36 @@ class DoubaoASR:
                             resp.type == ResponseType.ERROR
                             and not surfaced_output
                             and attempt + 1 < attempts
-                            and source.can_replay
-                            and _is_transient_upstream_error(resp)
+                            and is_transient_upstream_error(resp)
                         ):
-                            retry_needed = True
+                            retry_response = resp
                             break
-                        if resp.type not in (
-                            ResponseType.TASK_STARTED,
-                            ResponseType.SESSION_STARTED,
-                            ResponseType.HEARTBEAT,
-                            ResponseType.ERROR,
-                        ):
+                        if resp.type not in _NON_SURFACED_RESPONSE_TYPES:
                             surfaced_output = True
                         yield resp
+                except ASRError as exc:
+                    # 会话初始化（StartTask / StartSession）失败走异常路径，
+                    # 同样纳入瞬时错误重试判定。
+                    if (
+                        not surfaced_output
+                        and attempt + 1 < attempts
+                        and is_transient_asr_error(exc)
+                    ):
+                        retry_response = exc.response or ASRResponse(
+                            type=ResponseType.ERROR, error_msg=str(exc)
+                        )
+                    else:
+                        raise
                 finally:
                     await stream.aclose()
-                if not retry_needed:
+                if retry_response is None:
                     return
+                if not source.can_replay:
+                    # 瞬时错误可能在客户端还在说话（音频源未结束）时到达：
+                    # 继续把剩余音频读入重放缓冲，等客户端 commit 后用完整 PCM 重试。
+                    if not await source.drain(timeout=self.config.retry_drain_timeout):
+                        yield retry_response
+                        return
                 await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
         finally:
             await source.aclose()
@@ -840,7 +896,11 @@ def _parse_response(data: bytes) -> ASRResponse:
         return ASRResponse(type=ResponseType.TASK_FINISHED)
 
     if message_type in ("TaskFailed", "SessionFailed"):
-        return ASRResponse(type=ResponseType.ERROR, error_msg=status_message)
+        return ASRResponse(
+            type=ResponseType.ERROR,
+            error_msg=status_message,
+            status_code=pb.status_code,
+        )
 
     # 识别结果在 result_json 字段（字段 7）
     if not result_json:
@@ -928,14 +988,45 @@ def _parse_response(data: bytes) -> ASRResponse:
 
 
 # 网关在后端 RPC 阶段偶发返回的瞬时错误：同一段音频用新连接重试即可恢复。
-_TRANSIENT_UPSTREAM_ERROR_HINTS = ("service discovery failure",)
+_TRANSIENT_UPSTREAM_ERROR_HINTS = (
+    "service discovery failure",
+    "rpc error: code = 2",  # gRPC UNKNOWN：后端 RPC 阶段偶发失败
+)
+_TRANSIENT_UPSTREAM_STATUS_CODES = frozenset({50700000})
+
+# 这些响应不代表已经产出识别文本，不阻断重试；VAD_START 只表示“检测到语音”，
+# 重放音频时会再次触发，重复的 speech_started 对调用方无害。
+_NON_SURFACED_RESPONSE_TYPES = frozenset({
+    ResponseType.TASK_STARTED,
+    ResponseType.SESSION_STARTED,
+    ResponseType.HEARTBEAT,
+    ResponseType.VAD_START,
+    ResponseType.ERROR,
+})
 
 
-def _is_transient_upstream_error(response: ASRResponse) -> bool:
+def _is_transient_error_message(message: Optional[str]) -> bool:
+    lowered = (message or "").lower()
+    return any(hint in lowered for hint in _TRANSIENT_UPSTREAM_ERROR_HINTS)
+
+
+def is_transient_upstream_error(response: ASRResponse) -> bool:
+    """Return True when an upstream ERROR response is a known transient failure."""
     if response.type != ResponseType.ERROR:
         return False
-    message = (response.error_msg or "").lower()
-    return any(hint in message for hint in _TRANSIENT_UPSTREAM_ERROR_HINTS)
+    if response.status_code in _TRANSIENT_UPSTREAM_STATUS_CODES:
+        return True
+    return _is_transient_error_message(response.error_msg)
+
+
+def is_transient_asr_error(error: BaseException) -> bool:
+    """Classify exceptions raised on the non-yielded (session init / transport) path."""
+    if not isinstance(error, ASRError):
+        return False
+    response = error.response
+    if response is not None and is_transient_upstream_error(response):
+        return True
+    return _is_transient_error_message(str(error))
 
 
 # =============

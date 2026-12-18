@@ -32,6 +32,7 @@ class EngineError:
     source: str = "unknown"
     code: str | int | None = None
     exception_type: str | None = None
+    retryable: bool = False
     raw: Any = field(default=None, repr=False, compare=False)
 
     def to_public_dict(self) -> dict[str, Any]:
@@ -44,6 +45,8 @@ class EngineError:
             result["code"] = self.code
         if self.exception_type:
             result["exception_type"] = self.exception_type
+        if self.retryable:
+            result["retryable"] = True
         return result
 
 
@@ -87,7 +90,7 @@ class DoubaoIMEEngine:
             yield event
 
     async def _run(self, method_name: str, source) -> AsyncIterator[EngineEvent]:
-        from .asr import ASRError, ResponseType
+        from .asr import ASRError, ResponseType, is_transient_asr_error
 
         terminal_event_seen = False
         try:
@@ -124,6 +127,7 @@ class DoubaoIMEEngine:
                     message=str(exc) or "ASR SDK operation failed",
                     source="doubaoime_asr",
                     exception_type=f"{type(exc).__module__}.{type(exc).__qualname__}",
+                    retryable=is_transient_asr_error(exc),
                     raw=exc.response if exc.response is not None else exc,
                 )
             else:
@@ -157,9 +161,12 @@ class DoubaoIMEEngine:
         if kind == response_type.SESSION_FINISHED:
             return EngineEvent(type=EngineEventType.SESSION_FINISHED, raw=response)
         if kind == response_type.ERROR:
+            from .asr import is_transient_upstream_error
+
             error = EngineError(
                 message=response.error_msg or "ASR SDK reported an error",
                 source="doubaoime_asr",
+                retryable=is_transient_upstream_error(response),
                 raw=response,
             )
             return EngineEvent(type=EngineEventType.ERROR, error=error, raw=response)

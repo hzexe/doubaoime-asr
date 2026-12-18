@@ -195,3 +195,35 @@ async def test_cancellation_closes_sdk_generator_and_client_context():
 async def _empty_audio():
     if False:
         yield b""
+
+
+@pytest.mark.asyncio
+async def test_sdk_transient_error_is_flagged_retryable_without_inventing_code():
+    transient = ASRResponse(
+        type=ResponseType.ERROR,
+        error_msg="read backend response: rpc error: code = 2 desc = service discovery failure",
+        status_code=50700000,
+    )
+    client = FakeClient(None, file_events=[transient])
+    engine = DoubaoIMEEngine(client_factory=lambda config: client)
+
+    events = [event async for event in engine.transcribe_file(b"audio")]
+
+    error = events[0].error
+    assert error.retryable is True
+    public = error.to_public_dict()
+    assert public["retryable"] is True
+    assert "code" not in public
+
+
+@pytest.mark.asyncio
+async def test_sdk_non_transient_error_is_not_flagged_retryable():
+    sdk_error = sdk_response(ResponseType.ERROR, error_msg="unauthorized token")
+    client = FakeClient(None, file_events=[sdk_error])
+    engine = DoubaoIMEEngine(client_factory=lambda config: client)
+
+    events = [event async for event in engine.transcribe_file(b"audio")]
+
+    error = events[0].error
+    assert error.retryable is False
+    assert "retryable" not in error.to_public_dict()

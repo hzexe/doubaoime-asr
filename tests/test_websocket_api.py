@@ -5,7 +5,9 @@ import json
 import pytest
 
 import doubaoime_asr.websocket_api as websocket_api
-from doubaoime_asr.engine import EngineError, EngineEvent, EngineEventType
+from doubaoime_asr.asr import ASRResponse, DoubaoASR, ResponseType
+from doubaoime_asr.config import ASRConfig
+from doubaoime_asr.engine import DoubaoIMEEngine, EngineError, EngineEvent, EngineEventType
 
 
 class FakeWebSocket:
@@ -216,7 +218,9 @@ class ErrorEventEngine:
         yield EngineEvent(EngineEventType.VAD_START)
         yield EngineEvent(
             EngineEventType.ERROR,
-            error=EngineError(message="upstream rejected session", source="doubao_sdk", code=1234),
+            error=EngineError(
+                message="upstream rejected session", source="doubao_sdk", code=1234, retryable=True
+            ),
         )
 
 
@@ -232,6 +236,7 @@ async def test_websocket_preserves_sdk_error_source_and_code():
     assert error["error"]["source"] == "doubao_sdk"
     assert error["error"]["code"] == 1234
     assert error["error"]["message"] == "upstream rejected session"
+    assert error["error"]["retryable"] is True
     await ws.disconnect()
     await task
 
@@ -309,5 +314,91 @@ async def test_websocket_accepts_base64_audio_append():
     events = await collect_until(ws, "audio.committed")
     assert any(event["type"] == "transcription.final" for event in events)
     assert engine.calls == 1
+    await ws.disconnect()
+    await task
+
+
+def _scripted_retry_engine(monkeypatch, *, retry_drain_timeout=1.0):
+    """Real SDK retry logic behind the engine adapter with a scripted upstream."""
+    sdk_client = DoubaoASR(
+        ASRConfig(
+            token="test-token",
+            device_id="test-device",
+            max_attempts=2,
+            retry_backoff=0,
+            retry_drain_timeout=retry_drain_timeout,
+        )
+    )
+    state = {"attempts": 0}
+
+    async def fake_once(audio_source):
+        state["attempts"] += 1
+        attempt = state["attempts"]
+        total_bytes = 0
+        async for chunk in audio_source:
+            total_bytes += len(chunk)
+            if attempt == 1:
+                yield ASRResponse(ResponseType.VAD_START)
+                yield ASRResponse(
+                    ResponseType.ERROR,
+                    error_msg=(
+                        "read backend response: rpc error: code = 2 "
+                        "desc = service discovery failure"
+                    ),
+                    status_code=50700000,
+                )
+                return
+        yield ASRResponse(ResponseType.FINAL_RESULT, text=f"recovered:{total_bytes}")
+        yield ASRResponse(ResponseType.SESSION_FINISHED)
+
+    monkeypatch.setattr(sdk_client, "_transcribe_realtime_once", fake_once)
+    engine = DoubaoIMEEngine(
+        config=ASRConfig(token="test-token", device_id="test-device"),
+        client_factory=lambda config: sdk_client,
+    )
+    return engine, state
+
+
+@pytest.mark.asyncio
+async def test_websocket_transient_error_waits_for_commit_then_replays_and_succeeds(monkeypatch):
+    engine, state = _scripted_retry_engine(monkeypatch)
+    ws = FakeWebSocket()
+    task = asyncio.create_task(
+        websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key="")
+    )
+    assert (await ws.next_event())["type"] == "session.ready"
+
+    await ws.send_bytes(b"\x01\x00" * 320)
+    assert (await ws.next_event())["type"] == "transcription.speech_started"
+
+    # 上游在音频源未结束时返回瞬时错误：服务端不立即报错，等待客户端继续发送并 commit。
+    await ws.send_bytes(b"\x02\x00" * 160)
+    await ws.send_message({"type": "audio.commit"})
+    events = await collect_until(ws, "audio.committed")
+
+    assert [event["type"] for event in events].count("transcription.error") == 0
+    finals = [event["text"] for event in events if event["type"] == "transcription.final"]
+    assert finals == ["recovered:960"]
+    assert state["attempts"] == 2
+    await ws.disconnect()
+    await task
+
+
+@pytest.mark.asyncio
+async def test_websocket_reports_retryable_error_when_source_drain_times_out(monkeypatch):
+    engine, state = _scripted_retry_engine(monkeypatch, retry_drain_timeout=0.05)
+    ws = FakeWebSocket()
+    task = asyncio.create_task(
+        websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key="")
+    )
+    assert (await ws.next_event())["type"] == "session.ready"
+
+    await ws.send_bytes(b"\x01\x00" * 320)
+    assert (await ws.next_event())["type"] == "transcription.speech_started"
+
+    error = await ws.next_event()
+    assert error["type"] == "transcription.error"
+    assert error["error"]["retryable"] is True
+    assert state["attempts"] == 1
     await ws.disconnect()
     await task

@@ -16,7 +16,7 @@
 ## 行为状态与取舍
 
 - **已验证的 SDK 行为**：音频输入为 16 kHz mono PCM16；SDK 内部进行 Opus 编码并发送 Protobuf 请求，突发 PCM 输入按帧长节流而实时输入不额外延迟；音频源正常结束后发送 `FinishSession`，收到 `SessionFinished` 后发送 `FinishTask` 释放云端 task，并短暂等待 `TaskFinished` 确认；确认超时或缺失不会把已完成的识别结果改成错误；上游识别错误或客户端取消已建立的 session 时也会尽力发送 `FinishTask`（不阻塞等待确认）；Engine adapter 输出 VAD、partial snapshot、final、session-finished 和 error，其中 long audio 可能输出多个分段 final。
-- **偶发上游瞬时错误重试**：参考社区项目（gfreezy/DoubaoASR、fcitx5-vinput/vinput-registry、royess/doubao-ime-linux）的联调记录与本次实测均表明，网关在后端 RPC 阶段偶发返回 `SessionFailed` status_code=50700000 `service discovery failure`，同一音频重连重试即可恢复，凭据本身仍有效。SDK 在尚未向调用方输出任何 partial/final 之前，会用新的上游连接和新的 `request_id` 整体重试（`ASRConfig.max_attempts` 默认 3，`ASRConfig.retry_backoff` 默认 0.5 秒）；重试耗尽后原样返回上游错误。流式路径仅在音频源已完整读取且已记录 PCM（默认上限 25 MiB）时才能重放，否则直接返回错误。
+- **偶发上游瞬时错误重试**：参考社区项目（gfreezy/DoubaoASR、fcitx5-vinput/vinput-registry、royess/doubao-ime-linux）的联调记录与本次实测均表明，网关在后端 RPC 阶段偶发返回 `SessionFailed` status_code=50700000 `service discovery failure`，同一音频重连重试即可恢复，凭据本身仍有效。SDK 在尚未向调用方输出任何 partial/final 之前，会用新的上游连接和新的 `request_id` 整体重试（`ASRConfig.max_attempts` 默认 3，`ASRConfig.retry_backoff` 默认 0.5 秒）；瞬时错误判定覆盖 `status_code=50700000`、`service discovery failure` 与 `rpc error: code = 2` 文本；会话初始化（StartTask / StartSession）阶段抛出的瞬时错误同样纳入重试。仅收到 VAD_START 不视为已输出文本，不阻断重试（重放音频会再次触发 `transcription.speech_started`）。流式路径在瞬时错误时若音频源尚未结束，会继续读取并缓存剩余 PCM，等客户端 commit（最长 `ASRConfig.retry_drain_timeout`，默认 2 秒）后用完整音频重放；等待超时、超过 25 MiB 记录上限或已输出 partial/final 时不重试。服务端重试耗尽或无法重放时，`transcription.error` 的 `error.retryable=true` 表示调用方可用新连接重发该 utterance；重试耗尽后原样返回上游错误。
 - **本服务定义的私有传输约定**：`session.configure`、`audio.append`、`audio.commit`、`audio.clear`、`session.close` 及 `session.*` / `transcription.*` 服务端事件。它们只存在于本项目客户端与服务端之间，不声称是豆包上游字段或消息。
 - **基于 SDK 生命周期的实现取舍**：每次 `audio.commit` 结束一个音频源并关闭一轮上游 SDK session；下一轮创建新的 SDK session。SDK 没有证明可复用已结束的 session，因此不在 commit 后复用同一个上游流。
 - **未知/不支持**：上游应用层心跳格式、partial 的 offset/correction 语义、音频时间戳和字幕 segment 均没有足够依据；本服务不伪造这些字段。连接保活使用 WebSocket 传输层 ping/pong。
@@ -60,7 +60,7 @@
 | `transcription.partial` | `session_id`、`utterance_id`、`text` | 对应 Engine `PARTIAL`；`text` 是当前 VAD 分段的最新快照，客户端应整体替换本段临时文本，不应拼接为 delta |
 | `transcription.final` | `session_id`、`utterance_id`、`text` | 对应 Engine `FINAL`；长音频按 VAD 分段时一个 utterance 可能收到多个 final，每段文本互不包含，客户端应按到达顺序拼接 |
 | `transcription.finished` | `session_id`、`utterance_id` | 对应 Engine `SESSION_FINISHED` |
-| `transcription.error` | `session_id`、`utterance_id`、`error` | 对应 Engine `ERROR` 或未知运行异常；保留来源，未知错误不伪造 code |
+| `transcription.error` | `session_id`、`utterance_id`、`error` | 对应 Engine `ERROR` 或未知运行异常；保留来源，未知错误不伪造 code；可重试的瞬时上游错误带 `error.retryable=true` |
 | `audio.committed` | `session_id`、`utterance_id` | 本轮 SDK session 正常结束后发送 |
 | `audio.cleared` | `session_id` | 当前未 commit 的 utterance 已取消 |
 | `protocol.error` | `error.message`、可选 `event` | JSON、消息类型、音频格式或大小校验失败 |
@@ -77,7 +77,7 @@
 ## 错误与关闭
 
 - 无效 JSON、未知消息类型、非法 Base64、空 commit、奇数字节 PCM、不支持的采样率/声道/格式及超限 chunk 返回 `protocol.error`；连接保持打开，客户端可修正后继续。
-- 上游/适配层失败返回 `transcription.error`。若 SDK 未提供可确认的错误码，`error` 中不包含自创 code。
+- 上游/适配层失败返回 `transcription.error`。若 SDK 未提供可确认的错误码，`error` 中不包含自创 code。可重试的瞬时上游错误（服务端自动重试耗尽或无法重放）带 `error.retryable=true`，客户端可用新连接重发该 utterance。
 - 客户端断开、`session.close`、`audio.clear` 时取消当前任务并关闭底层异步流；取消不会伪装为普通识别成功。
 - 当前每个 utterance 使用单独上游 session；commit 后结束当前音频源并触发 SDK 的 `FinishSession`，收到 `SessionFinished` 后发送 `FinishTask` 释放服务端任务与设备并发额度，并短时间等待 `TaskFinished` 确认；确认超时不会丢弃已完成的 FINAL_RESULT/终态事件。若客户端取消已建立的 session，SDK 清理路径也会尽力发送 `FinishTask`。多轮 commit 由新的 SDK session 承接，不复用已结束的 producer。
 
