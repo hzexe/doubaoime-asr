@@ -160,6 +160,9 @@ async def transcribe_realtime(
 | `sample_rate` | int | 16000 | 采样率 |
 | `channels` | int | 1 | 声道数 |
 | `enable_punctuation` | bool | True | 是否启用标点 |
+| `max_attempts` | int | 3 | 上游瞬时错误的整体重试次数 |
+| `retry_backoff` | float | 0.5 | 重试退避基数（秒），随尝试次数递增 |
+| `retry_drain_timeout` | float | 2.0 | 实时流重试前等待音频源结束（客户端 commit）的最长秒数 |
 
 ### ResponseType
 
