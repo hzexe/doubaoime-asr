@@ -11,13 +11,28 @@
 | `response_format=json` | 返回 `{"text":"..."}` |
 | `response_format=text` | 返回 `text/plain` 识别文本 |
 
+## 接受但忽略（兼容其它客户端）
+
+为兼容把 OpenAI Audio / faster-whisper 风格参数一并转发过来的客户端，以下参数**允许传值且不会返回 422**，但会被服务端忽略，并在控制台/WARNING 日志中明确告警；识别结果与不传这些参数时一致。
+
+| 参数 | 当前行为 |
+| --- | --- |
+| `language` | 可传任意值，忽略并告警；当前 SDK adapter 没有可验证的语言覆盖配置 |
+| `prompt` | 可传非空值，忽略并告警；底层 SDK 没有 prompt 参数 |
+| `temperature` | 可传任意值，忽略并告警；底层 SDK 没有温度参数 |
+
+告警示例（stderr / uvicorn 日志）：
+
+```
+WARNING  Ignoring compatibility parameter 'language'='en': unsupported by the current ASR engine
+```
+
+告警仅表示参数未生效，不代表请求失败；不传这三个参数时不会产生该告警。
+
 ## 明确不支持
 
 | 参数/格式 | 行为与原因 |
 | --- | --- |
-| `language` | 若提供则返回 422；当前 SDK adapter 没有可验证的语言覆盖配置 |
-| `prompt` | 非空时返回 422；底层 SDK 没有 prompt 参数 |
-| `temperature` | 若提供则返回 422；底层 SDK 没有温度参数 |
 | `timestamp_granularities` | 非空时返回 422；底层事件不提供时间戳/片段边界 |
 | `verbose_json`、`srt`、`vtt` | 返回 422；不会伪造空 segments、时间戳或字幕 |
 
@@ -35,4 +50,4 @@ curl -X POST http://localhost:8000/v1/audio/transcriptions \
 
 ## 验证边界
 
-单元测试覆盖格式渲染、参数拒绝、空文件、大小限制、临时文件清理和上游错误映射。真实 SDK 文件识别在 Windows x64 环境完成过端到端验证；该验证不意味着 SDK 支持语言提示、时间戳或 prompt。
+单元测试覆盖格式渲染、兼容性参数告警与忽略、参数拒绝、空文件、大小限制、临时文件清理和上游错误映射。真实 SDK 文件识别在 Windows x64 环境完成过端到端验证；该验证不意味着 SDK 支持语言提示、时间戳、prompt 或温度参数。

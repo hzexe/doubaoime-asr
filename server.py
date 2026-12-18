@@ -5,6 +5,7 @@ transcription contract. The realtime WebSocket is a service protocol, not an
 OpenAI Realtime compatibility claim.
 """
 
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -27,6 +28,8 @@ from doubaoime_asr.websocket_api import handle_realtime_asr
 from doubaoime_asr.scheduler import SchedulerQueueFull, SchedulerQueueTimeout, TaskScheduler
 
 app = FastAPI(title="Doubao IME ASR")
+
+logger = logging.getLogger(__name__)
 
 # 与 Docker Compose 的 env_file 行为保持一致：本地运行也会读取项目根目录的
 # .env。已存在的进程环境变量优先级更高（load_dotenv 默认不覆盖），因此容器
@@ -81,6 +84,20 @@ def get_scheduler() -> TaskScheduler:
         )
     return _scheduler
 
+
+def _warn_ignored_compat_param(name: str, value) -> None:
+    """为兼容其它客户端而忽略不支持的参数时，记录一条告警日志。
+
+    language / prompt / temperature 不属于当前 Doubao IME SDK adapter 实现的
+    识别子集。为了兼容把 OpenAI Audio 风格参数一并转发过来的客户端，这里不再
+    返回 422，而是接受传值、忽略它，并在控制台/日志中明确告警——静默丢弃会掩盖
+    客户端的无效配置，直接报 422 又会中断本来可以正常识别的调用。
+    """
+    logger.warning(
+        "Ignoring compatibility parameter '%s'=%r: unsupported by the current ASR engine",
+        name,
+        value,
+    )
 
 
 # ── 基础路由 ──────────────────────────────────────────────
@@ -138,11 +155,17 @@ async def transcribe(
     """Transcribe an uploaded file using the supported faster-whisper-style subset."""
     if model != "doubao-asr":
         raise HTTPException(status_code=422, detail="Unsupported model; expected 'doubao-asr'")
+
+    # 兼容其它客户端：language / prompt / temperature 允许传值但被忽略，仅告警。
+    # 这三个参数底层 SDK 均不支持（详见 _warn_ignored_compat_param 的注释），
+    # 不再因它们返回 422，避免客户端的无害透传中断识别请求。
     if language is not None:
-        raise HTTPException(
-            status_code=422,
-            detail="language is not supported by the current Doubao IME SDK adapter",
-        )
+        _warn_ignored_compat_param("language", language)
+    if prompt not in (None, ""):
+        _warn_ignored_compat_param("prompt", prompt)
+    if temperature is not None:
+        _warn_ignored_compat_param("temperature", temperature)
+
     if response_format not in {"json", "text"}:
         raise HTTPException(
             status_code=422,
@@ -151,10 +174,6 @@ async def transcribe(
                 "only 'json' and 'text' are available because the engine does not expose timestamps"
             ),
         )
-    if prompt not in (None, ""):
-        raise HTTPException(status_code=422, detail="prompt is not supported by the current ASR engine")
-    if temperature is not None:
-        raise HTTPException(status_code=422, detail="temperature is not supported by the current ASR engine")
     if timestamp_granularities:
         raise HTTPException(
             status_code=422,

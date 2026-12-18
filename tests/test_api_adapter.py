@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -75,12 +76,9 @@ async def test_file_api_concatenates_multiple_final_segments(monkeypatch):
     "kwargs, expected",
     [
         ({"model": "whisper-1"}, "Unsupported model"),
-        ({"language": "en"}, "language is not supported"),
         ({"response_format": "srt"}, "only 'json' and 'text'"),
         ({"response_format": "vtt"}, "only 'json' and 'text'"),
         ({"response_format": "verbose_json"}, "only 'json' and 'text'"),
-        ({"prompt": "context"}, "prompt is not supported"),
-        ({"temperature": 0.2}, "temperature is not supported"),
         ({"timestamp_granularities": ["segment"]}, "timestamp_granularities is not supported"),
     ],
 )
@@ -96,6 +94,55 @@ async def test_file_api_rejects_unsupported_compatibility_options(kwargs, expect
         await server.transcribe(**args)
     assert caught.value.status_code == 422
     assert expected in caught.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, param_name",
+    [
+        ({"language": "en"}, "language"),
+        ({"prompt": "context"}, "prompt"),
+        ({"temperature": 0.2}, "temperature"),
+    ],
+)
+async def test_file_api_ignores_compatibility_params_with_warning(
+    monkeypatch, caplog, kwargs, param_name
+):
+    """其它客户端透传的 language/prompt/temperature 不应再触发 422，只告警并忽略。"""
+    engine = FileEngine(EngineEvent(EngineEventType.FINAL, text="recognized"))
+    monkeypatch.setattr(server, "get_engine", lambda: engine)
+    upload = UploadFile(filename="voice.wav", file=io.BytesIO(b"sample-audio"))
+    args = {
+        "file": upload, "model": "doubao-asr", "language": None,
+        "response_format": "json", "prompt": None, "temperature": None,
+        "timestamp_granularities": None, "key": "",
+    }
+    args.update(kwargs)
+
+    with caplog.at_level(logging.WARNING, logger=server.logger.name):
+        response = await server.transcribe(**args)
+
+    assert json.loads(response.body) == {"text": "recognized"}
+    assert any(param_name in record.message for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_file_api_ignores_all_compatibility_params_together(monkeypatch, caplog):
+    engine = FileEngine(EngineEvent(EngineEventType.FINAL, text="recognized"))
+    monkeypatch.setattr(server, "get_engine", lambda: engine)
+    upload = UploadFile(filename="voice.wav", file=io.BytesIO(b"sample-audio"))
+
+    with caplog.at_level(logging.WARNING, logger=server.logger.name):
+        response = await server.transcribe(
+            file=upload, model="doubao-asr", language="en", response_format="json",
+            prompt="context", temperature=0.2, timestamp_granularities=None, key="",
+        )
+
+    assert json.loads(response.body) == {"text": "recognized"}
+    warnings = [record.message for record in caplog.records]
+    assert any("language" in message for message in warnings)
+    assert any("prompt" in message for message in warnings)
+    assert any("temperature" in message for message in warnings)
 
 
 @pytest.mark.asyncio
