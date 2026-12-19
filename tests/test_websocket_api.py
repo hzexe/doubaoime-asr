@@ -9,6 +9,10 @@ from doubaoime_asr.asr import ASRResponse, DoubaoASR, ResponseType
 from doubaoime_asr.config import ASRConfig
 from doubaoime_asr.engine import DoubaoIMEEngine, EngineError, EngineEvent, EngineEventType
 
+DELTA = "conversation.item.input_audio_transcription.delta"
+COMPLETED = "conversation.item.input_audio_transcription.completed"
+FAILED = "conversation.item.input_audio_transcription.failed"
+
 
 class FakeWebSocket:
     def __init__(self, headers=None):
@@ -18,9 +22,11 @@ class FakeWebSocket:
         self.accepted = False
         self.closed = False
         self.close_code = None
+        self.negotiated_subprotocol = None
 
-    async def accept(self):
+    async def accept(self, subprotocol=None):
         self.accepted = True
+        self.negotiated_subprotocol = subprotocol
 
     async def receive(self):
         return await self.inbound.get()
@@ -46,6 +52,13 @@ class FakeWebSocket:
 
     async def next_event(self):
         return await asyncio.wait_for(self.outbound.get(), timeout=1)
+
+    async def handshake(self):
+        created = await self.next_event()
+        assert created["type"] == "session.created"
+        assert created["session"]["input_audio_format"] == "pcm16"
+        greeting = await self.next_event()
+        assert greeting["type"] == "conversation.created"
 
 
 class RecordingEngine:
@@ -95,28 +108,35 @@ async def test_websocket_streams_snapshots_and_supports_multiple_commits():
     task = asyncio.create_task(websocket_api.handle_realtime_asr(
         ws, lambda: engine, configured_api_key=""
     ))
-    ready = await ws.next_event()
-    assert ready["type"] == "session.ready"
-    assert ready["audio"] == {"format": "pcm_s16le", "sample_rate": 16000, "channels": 1}
+    await ws.handshake()
 
     await ws.send_message({
-        "type": "session.configure",
-        "audio": {"format": "pcm_s16le", "sample_rate": 16000, "channels": 1},
+        "type": "session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "sample_rate": 16000,
+            "channels": 1,
+        },
     })
-    assert (await ws.next_event())["type"] == "session.configured"
+    assert (await ws.next_event())["type"] == "session.updated"
 
     for round_number in (1, 2):
         await ws.send_bytes(b"\x01\x00" * 320)
-        assert (await ws.next_event())["type"] == "transcription.speech_started"
-        await ws.send_message({"type": "audio.commit"})
-        events = await collect_until(ws, "audio.committed")
-        partials = [event["text"] for event in events if event["type"] == "transcription.partial"]
-        assert partials == [f"round-{round_number}:snapshot-1", f"round-{round_number}:revised"]
-        final = next(event for event in events if event["type"] == "transcription.final")
-        assert final["text"] == f"round-{round_number}:final:1"
-        assert any(event["type"] == "transcription.finished" for event in events)
-        assert next(i for i, event in enumerate(events) if event["type"] == "transcription.final") < next(
-            i for i, event in enumerate(events) if event["type"] == "transcription.finished"
+        assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+        await ws.send_message({"type": "input_audio_buffer.commit"})
+        events = await collect_until(ws, "conversation.item.done")
+        assert any(event["type"] == "input_audio_buffer.committed" for event in events)
+        assert any(event["type"] == "conversation.item.created" for event in events)
+        deltas = [event for event in events if event["type"] == DELTA]
+        assert [event["delta"] for event in deltas] == [
+            f"round-{round_number}:snapshot-1", f"round-{round_number}:revised"
+        ]
+        assert deltas[-1]["snapshot"] == f"round-{round_number}:revised"
+        final = next(event for event in events if event["type"] == COMPLETED)
+        assert final["transcript"] == f"round-{round_number}:final:1"
+        assert any(event["type"] == "input_audio_buffer.speech_stopped" for event in events)
+        assert next(i for i, event in enumerate(events) if event["type"] == COMPLETED) < next(
+            i for i, event in enumerate(events) if event["type"] == "input_audio_buffer.speech_stopped"
         )
     assert engine.calls == 2
 
@@ -128,15 +148,15 @@ async def test_websocket_streams_snapshots_and_supports_multiple_commits():
 async def test_websocket_reports_malformed_json_empty_commit_and_invalid_base64():
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, RecordingEngine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
     await ws.send_text("{")
-    assert (await ws.next_event())["type"] == "protocol.error"
-    await ws.send_message({"type": "audio.commit"})
+    assert (await ws.next_event())["type"] == "error"
+    await ws.send_message({"type": "input_audio_buffer.commit"})
     error = await ws.next_event()
-    assert error["type"] == "protocol.error"
+    assert error["type"] == "error"
     assert "empty" in error["error"]["message"]
-    await ws.send_message({"type": "audio.append", "audio": "not base64!"})
-    assert (await ws.next_event())["type"] == "protocol.error"
+    await ws.send_message({"type": "input_audio_buffer.append", "audio": "not base64!"})
+    assert (await ws.next_event())["type"] == "error"
     await ws.disconnect()
     await task
 
@@ -146,14 +166,14 @@ async def test_websocket_rejects_unsupported_audio_configuration_and_odd_pcm():
     engine = RecordingEngine()
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
-    await ws.send_message({"type": "session.configure", "audio": {"sample_rate": 24000}})
+    await ws.handshake()
+    await ws.send_message({"type": "session.update", "session": {"sample_rate": 24000}})
     error = await ws.next_event()
-    assert error["type"] == "protocol.error"
-    assert "16 kHz mono" in error["error"]["message"]
+    assert error["type"] == "error"
+    assert "16000" in error["error"]["message"]
     await ws.send_bytes(b"\x01")
     error = await ws.next_event()
-    assert error["type"] == "protocol.error"
+    assert error["type"] == "error"
     assert "even number" in error["error"]["message"]
     assert engine.calls == 0
     await ws.disconnect()
@@ -165,11 +185,11 @@ async def test_websocket_clear_cancels_uncommitted_upstream_session():
     engine = BlockingEngine()
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
     await ws.send_bytes(b"\x01\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
-    await ws.send_message({"type": "audio.clear"})
-    assert (await ws.next_event())["type"] == "audio.cleared"
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+    await ws.send_message({"type": "input_audio_buffer.clear"})
+    assert (await ws.next_event())["type"] == "input_audio_buffer.cleared"
     await asyncio.wait_for(engine.closed.wait(), timeout=1)
     await ws.disconnect()
     await task
@@ -180,9 +200,9 @@ async def test_websocket_disconnect_cancels_upstream_session():
     engine = BlockingEngine()
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
-    await ws.send_bytes(b"\\x01\\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
+    await ws.handshake()
+    await ws.send_bytes(b"\x01\x00" * 320)
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
     await ws.disconnect()
     await task
     assert engine.closed.is_set()
@@ -194,20 +214,19 @@ async def test_websocket_idle_timeout_is_reported_as_unknown_engine_error(monkey
     engine = RecordingEngine()
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
     await ws.send_bytes(b"\x01\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
-    events = await collect_until(ws, "transcription.error")
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+    events = await collect_until(ws, "error")
     error = events[-1]["error"]
     assert error["source"] == "unknown"
     assert "Timed out" in error["message"]
 
-    # A timed-out upstream session must not leave a dead queue blocking the next utterance.
     await ws.send_bytes(b"\x01\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
-    await ws.send_message({"type": "audio.commit"})
-    recovered = await collect_until(ws, "audio.committed")
-    assert any(event["type"] == "transcription.final" for event in recovered)
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+    await ws.send_message({"type": "input_audio_buffer.commit"})
+    recovered = await collect_until(ws, "conversation.item.done")
+    assert any(event["type"] == COMPLETED for event in recovered)
     assert engine.calls == 2
     await ws.disconnect()
     await task
@@ -228,11 +247,13 @@ class ErrorEventEngine:
 async def test_websocket_preserves_sdk_error_source_and_code():
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, ErrorEventEngine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
-    await ws.send_bytes(b"\\x00\\x00")
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
+    await ws.handshake()
+    await ws.send_bytes(b"\x00\x00")
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+    failed = await ws.next_event()
+    assert failed["type"] == FAILED
     error = await ws.next_event()
-    assert error["type"] == "transcription.error"
+    assert error["type"] == "error"
     assert error["error"]["source"] == "doubao_sdk"
     assert error["error"]["code"] == 1234
     assert error["error"]["message"] == "upstream rejected session"
@@ -251,11 +272,11 @@ class FailingEngine:
 async def test_websocket_sanitizes_unexpected_exception_messages():
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, FailingEngine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
-    await ws.send_bytes(b"\\x00\\x00")
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
+    await ws.handshake()
+    await ws.send_bytes(b"\x00\x00")
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
     error = await ws.next_event()
-    assert error["type"] == "transcription.error"
+    assert error["type"] == "error"
     assert error["error"]["message"] == "ASR engine request failed"
     assert error["error"]["exception_type"].endswith("RuntimeError")
     assert "secret-token" not in str(error)
@@ -264,20 +285,18 @@ async def test_websocket_sanitizes_unexpected_exception_messages():
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_websocket_idle_connection_times_out_and_closes(monkeypatch):
     monkeypatch.setattr(websocket_api, "WS_IDLE_TIMEOUT_SECONDS", 0.02)
     ws = FakeWebSocket()
     await websocket_api.handle_realtime_asr(ws, RecordingEngine, configured_api_key="")
-    ready = await ws.next_event()
-    assert ready["type"] == "session.ready"
+    assert (await ws.next_event())["type"] == "session.created"
+    assert (await ws.next_event())["type"] == "conversation.created"
     error = await ws.next_event()
-    assert error["type"] == "protocol.error"
+    assert error["type"] == "error"
     assert "idle timeout" in error["error"]["message"]
     assert ws.closed and ws.close_code == 4408
 
 
-@pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_websocket_requires_bearer_auth_when_api_key_is_configured():
     ws = FakeWebSocket()
@@ -287,15 +306,25 @@ async def test_websocket_requires_bearer_auth_when_api_key_is_configured():
 
 
 @pytest.mark.asyncio
+async def test_websocket_accepts_openai_insecure_api_key_subprotocol():
+    ws = FakeWebSocket(headers={"sec-websocket-protocol": "realtime, openai-insecure-api-key.secret"})
+    task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, RecordingEngine, configured_api_key="secret"))
+    await ws.handshake()
+    assert ws.negotiated_subprotocol == "realtime"
+    await ws.disconnect()
+    await task
+
+
+@pytest.mark.asyncio
 async def test_websocket_rejects_oversized_base64_before_decoding(monkeypatch):
     monkeypatch.setattr(websocket_api, "MAX_WS_CHUNK_BYTES", 4)
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, RecordingEngine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
-    oversized = base64.b64encode(b"\\x00\\x00" * 8).decode("ascii")
-    await ws.send_message({"type": "audio.append", "audio": oversized})
+    await ws.handshake()
+    oversized = base64.b64encode(b"\x00\x00" * 8).decode("ascii")
+    await ws.send_message({"type": "input_audio_buffer.append", "audio": oversized})
     error = await ws.next_event()
-    assert error["type"] == "protocol.error"
+    assert error["type"] == "error"
     assert "Encoded audio chunk exceeds" in error["error"]["message"]
     await ws.disconnect()
     await task
@@ -306,20 +335,22 @@ async def test_websocket_accepts_base64_audio_append():
     engine = RecordingEngine()
     ws = FakeWebSocket()
     task = asyncio.create_task(websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key=""))
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
     audio = b"\x00\x00" * 160
-    await ws.send_message({"type": "audio.append", "audio": base64.b64encode(audio).decode("ascii")})
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
-    await ws.send_message({"type": "audio.commit"})
-    events = await collect_until(ws, "audio.committed")
-    assert any(event["type"] == "transcription.final" for event in events)
+    await ws.send_message({
+        "type": "input_audio_buffer.append",
+        "audio": base64.b64encode(audio).decode("ascii"),
+    })
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
+    await ws.send_message({"type": "input_audio_buffer.commit"})
+    events = await collect_until(ws, "conversation.item.done")
+    assert any(event["type"] == COMPLETED for event in events)
     assert engine.calls == 1
     await ws.disconnect()
     await task
 
 
 def _scripted_retry_engine(monkeypatch, *, retry_drain_timeout=1.0):
-    """Real SDK retry logic behind the engine adapter with a scripted upstream."""
     sdk_client = DoubaoASR(
         ASRConfig(
             token="test-token",
@@ -366,18 +397,17 @@ async def test_websocket_transient_error_waits_for_commit_then_replays_and_succe
     task = asyncio.create_task(
         websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key="")
     )
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
 
     await ws.send_bytes(b"\x01\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
 
-    # 上游在音频源未结束时返回瞬时错误：服务端不立即报错，等待客户端继续发送并 commit。
     await ws.send_bytes(b"\x02\x00" * 160)
-    await ws.send_message({"type": "audio.commit"})
-    events = await collect_until(ws, "audio.committed")
+    await ws.send_message({"type": "input_audio_buffer.commit"})
+    events = await collect_until(ws, "conversation.item.done")
 
-    assert [event["type"] for event in events].count("transcription.error") == 0
-    finals = [event["text"] for event in events if event["type"] == "transcription.final"]
+    assert [event["type"] for event in events].count("error") == 0
+    finals = [event["transcript"] for event in events if event["type"] == COMPLETED]
     assert finals == ["recovered:960"]
     assert state["attempts"] == 2
     await ws.disconnect()
@@ -391,13 +421,15 @@ async def test_websocket_reports_retryable_error_when_source_drain_times_out(mon
     task = asyncio.create_task(
         websocket_api.handle_realtime_asr(ws, lambda: engine, configured_api_key="")
     )
-    assert (await ws.next_event())["type"] == "session.ready"
+    await ws.handshake()
 
     await ws.send_bytes(b"\x01\x00" * 320)
-    assert (await ws.next_event())["type"] == "transcription.speech_started"
+    assert (await ws.next_event())["type"] == "input_audio_buffer.speech_started"
 
+    failed = await ws.next_event()
+    assert failed["type"] == FAILED
     error = await ws.next_event()
-    assert error["type"] == "transcription.error"
+    assert error["type"] == "error"
     assert error["error"]["retryable"] is True
     assert state["attempts"] == 1
     await ws.disconnect()

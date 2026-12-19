@@ -152,8 +152,11 @@ class ASRConfig:
     # 上游偶发瞬时错误（例如网关返回 service discovery failure）的整段重试
     max_attempts: int = 3
     retry_backoff: float = 0.5
-    # 实时路径重试前等待音频源结束（客户端 commit）的最长秒数；超时则放弃重试
-    retry_drain_timeout: float = 2.0
+    # 实时路径重试前等待音频源结束（客户端 commit）的最长秒数；超时则放弃重试。
+    # 需覆盖客户端说完一整句话所需时间：瞬时错误可能在音频流中途到达，此时
+    # 必须继续读完整段音频才能重放。与 websocket_api.AUDIO_IDLE_TIMEOUT_SECONDS
+    # 对齐为 30 秒；客户端 commit 时 drain 会立即结束，30 秒只是上限。
+    retry_drain_timeout: float = 30.0
 
     # 内部状态
     _credentials: Optional[DeviceCredentials] = field(default=None, repr=None)

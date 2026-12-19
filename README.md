@@ -162,7 +162,7 @@ async def transcribe_realtime(
 | `enable_punctuation` | bool | True | 是否启用标点 |
 | `max_attempts` | int | 3 | 上游瞬时错误的整体重试次数 |
 | `retry_backoff` | float | 0.5 | 重试退避基数（秒），随尝试次数递增 |
-| `retry_drain_timeout` | float | 2.0 | 实时流重试前等待音频源结束（客户端 commit）的最长秒数 |
+| `retry_drain_timeout` | float | 30.0 | 实时流重试前等待音频源结束（客户端 commit）的最长秒数；需覆盖一整句话的时长，commit 时会立即结束，30 秒仅为上限 |
 
 ### ResponseType
 
@@ -180,7 +180,7 @@ async def transcribe_realtime(
 
 ## HTTP / WebSocket 服务端
 
-文件接口提供有限的 faster-whisper 风格兼容子集；实时 WebSocket 使用本项目定义的服务协议。两者均不宣称 OpenAI API / Realtime API 全量兼容。
+文件接口提供有限的 faster-whisper 风格兼容子集；实时 WebSocket 遵循 OpenAI Realtime API 事件规范（transcription-only 子集）。两者均不宣称对应 API 的全量兼容。
 
 ### Docker 部署（推荐）
 
@@ -243,7 +243,7 @@ python server.py
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | `/v1/audio/transcriptions` | POST | faster-whisper 风格文件转录子集（详见 [文件转录兼容范围](docs/file-transcription.md)） |
-| `/v1/realtime` | WebSocket | 项目自定义的实时音频流协议（详见 [实时 WebSocket 协议](docs/realtime-websocket.md)） |
+| `/v1/realtime` | WebSocket | OpenAI Realtime 兼容的实时转写协议（transcription 子集，详见 [实时 WebSocket 协议](docs/realtime-websocket.md)） |
 | `/v1/models` | GET | 模型列表 |
 
 非流式识别示例：

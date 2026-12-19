@@ -1,4 +1,4 @@
-"""Mock end-to-end smoke test for the project WebSocket protocol.
+"""Mock end-to-end smoke test for the OpenAI Realtime compatible WebSocket protocol.
 
 Run with: python tests/test_delta.py
 """
@@ -44,30 +44,36 @@ async def run_test():
     task = asyncio.create_task(srv.serve(sockets=[sock]))
     await asyncio.sleep(0.5)
     try:
-        partials = []
+        deltas = []
+        snapshots = []
         finals = []
         async with ws_connect(f"ws://127.0.0.1:{port}/v1/realtime") as ws:
-            ready = json.loads(await ws.recv())
-            assert ready["type"] == "session.ready"
+            created = json.loads(await ws.recv())
+            assert created["type"] == "session.created"
+            greeting = json.loads(await ws.recv())
+            assert greeting["type"] == "conversation.created"
             await ws.send(b"\x00\x00" * 320)
             started = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
-            assert started["type"] == "transcription.speech_started"
-            await ws.send(json.dumps({"type": "audio.commit"}))
+            assert started["type"] == "input_audio_buffer.speech_started"
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
 
             while True:
                 event = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
-                if event["type"] == "transcription.partial":
-                    partials.append(event["text"])
-                elif event["type"] == "transcription.final":
-                    finals.append(event["text"])
-                elif event["type"] == "transcription.error":
+                event_type = event["type"]
+                if event_type == "conversation.item.input_audio_transcription.delta":
+                    deltas.append(event["delta"])
+                    snapshots.append(event["snapshot"])
+                elif event_type == "conversation.item.input_audio_transcription.completed":
+                    finals.append(event["transcript"])
+                elif event_type == "error":
                     raise AssertionError(event)
-                elif event["type"] == "audio.committed":
+                elif event_type == "conversation.item.done":
                     break
 
-        assert partials == ["你好", "你好世界"], partials
+        assert deltas == ["你好", "世界"], deltas
+        assert snapshots == ["你好", "你好世界"], snapshots
         assert finals == ["你好世界"], finals
-        print("Project WebSocket protocol smoke test: passed")
+        print("OpenAI Realtime compatible WebSocket smoke test: passed")
     finally:
         srv.should_exit = True
         await task

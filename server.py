@@ -1,8 +1,8 @@
 """Doubao IME ASR service.
 
 The file endpoint implements a deliberately bounded faster-whisper-style
-transcription contract. The realtime WebSocket is a service protocol, not an
-OpenAI Realtime compatibility claim.
+transcription contract. The realtime WebSocket implements an OpenAI Realtime
+API compatible event contract for a transcription-only session.
 """
 
 import logging
@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 # .env。已存在的进程环境变量优先级更高（load_dotenv 默认不覆盖），因此容器
 # 注入的 env_file 值和 shell/IDE 显式设置的变量不会被 .env 改写。
 load_dotenv()
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 
 API_KEY = os.environ.get("API_KEY", "")
 CREDENTIAL_PATH = os.environ.get("CREDENTIAL_PATH", "./credentials.json")
@@ -231,7 +236,7 @@ async def transcribe(
 
 @app.websocket("/v1/realtime")
 async def realtime_asr(ws: WebSocket, api_key: str | None = Query(default=None)):
-    """Serve the project-owned PCM streaming protocol; see docs/realtime-websocket.md."""
+    """OpenAI Realtime compatible transcription session; see docs/realtime-websocket.md."""
     await handle_realtime_asr(
         ws, get_engine, configured_api_key=API_KEY, query_api_key=api_key,
         scheduler=get_scheduler(),
