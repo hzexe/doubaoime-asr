@@ -10,8 +10,8 @@
 - 等待队列默认最多 32 项，按 FIFO 顺序发放空闲执行槽。
 - 等待执行槽默认最多 30 秒；队列已满时立即拒绝。
 - HTTP 文件转录在上传落盘后进入调度器；队列满或排队超时返回 HTTP 503，并附带 `Retry-After: 1`。上传临时文件仍由请求的 `finally` 清理。
-- WebSocket 按 utterance 申请执行槽。排队期间，服务端继续消费客户端音频并写入 `SpooledTemporaryFile`（内存阈值 1 MiB，超过后自动落盘），因此客户端仍可发送 `audio.commit`，不会因内部队列满而卡住读取循环。获得执行槽后先回放排队音频，再继续实时消费后续 chunk。
-- WebSocket 队列满或排队超时会发送 `transcription.error`，错误来源为 `scheduler`；当前 utterance 被拒绝，客户端应 commit/clear 后再开始下一轮。
+- WebSocket 按 utterance 申请执行槽。排队期间，服务端继续消费客户端音频并写入 `SpooledTemporaryFile`（内存阈值 1 MiB，超过后自动落盘），因此客户端仍可发送 `input_audio_buffer.commit`，不会因内部队列满而卡住读取循环。获得执行槽后先回放排队音频，再继续实时消费后续 chunk。
+- WebSocket 队列满或排队超时会发送 OpenAI Realtime 的 `error` 事件，错误来源为 `scheduler`；当前 utterance 被拒绝，客户端应 commit/clear 后再开始下一轮。
 
 ## 配置
 

@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import json
+import logging
 from pathlib import Path
 import time
 from typing import AsyncIterator, Callable, List, Optional, Union
@@ -16,6 +17,8 @@ from websockets import ClientConnection
 from .config import ASRConfig, SessionConfig
 from .audio import AudioEncoder
 from .asr_pb2 import AsrRequest, AsrResponse as AsrResponsePb, FrameState
+
+logger = logging.getLogger(__name__)
 
 # PCM 音频数据的类型别名
 AudioChunk = bytes
@@ -264,38 +267,74 @@ class DoubaoASR:
         for attempt in range(attempts):
             surfaced_output = False
             retry_response: Optional[ASRResponse] = None
+            logger.info("ASR stream attempt %d/%d starting", attempt + 1, attempts)
             stream = self._transcribe_stream_once(opus_frames, realtime=realtime)
             try:
                 async for resp in stream:
-                    if (
-                        resp.type == ResponseType.ERROR
-                        and not surfaced_output
-                        and attempt + 1 < attempts
-                        and is_transient_upstream_error(resp)
-                    ):
-                        retry_response = resp
-                        break
+                    if resp.type == ResponseType.ERROR:
+                        transient = is_transient_upstream_error(resp)
+                        logger.info(
+                            "ASR stream attempt %d/%d: upstream ERROR transient=%s "
+                            "surfaced=%s status=%s msg=%s",
+                            attempt + 1, attempts, transient, surfaced_output,
+                            resp.status_code, resp.error_msg,
+                        )
+                        if (
+                            not surfaced_output
+                            and attempt + 1 < attempts
+                            and transient
+                        ):
+                            retry_response = resp
+                            logger.info(
+                                "ASR stream attempt %d/%d: retrying after transient ERROR",
+                                attempt + 1, attempts,
+                            )
+                            break
+                        logger.info(
+                            "ASR stream attempt %d/%d: not retrying "
+                            "(surfaced=%s, attempts_left=%d, transient=%s)",
+                            attempt + 1, attempts, surfaced_output,
+                            attempts - attempt - 1, transient,
+                        )
                     if resp.type not in _NON_SURFACED_RESPONSE_TYPES:
                         surfaced_output = True
                     yield resp
             except ASRError as exc:
                 # 会话初始化（StartTask / StartSession）失败走异常路径，
                 # 同样纳入瞬时错误重试判定。
+                transient = is_transient_asr_error(exc)
+                logger.info(
+                    "ASR stream attempt %d/%d: ASRError transient=%s surfaced=%s msg=%s",
+                    attempt + 1, attempts, transient, surfaced_output, str(exc),
+                )
                 if (
                     not surfaced_output
                     and attempt + 1 < attempts
-                    and is_transient_asr_error(exc)
+                    and transient
                 ):
                     retry_response = exc.response or ASRResponse(
                         type=ResponseType.ERROR, error_msg=str(exc)
                     )
+                    logger.info(
+                        "ASR stream attempt %d/%d: retrying after transient ASRError",
+                        attempt + 1, attempts,
+                    )
                 else:
+                    logger.info(
+                        "ASR stream attempt %d/%d: re-raising ASRError",
+                        attempt + 1, attempts,
+                    )
                     raise
             finally:
                 await stream.aclose()
             if retry_response is None:
                 return
-            await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
+            delay = self.config.retry_backoff * (attempt + 1)
+            logger.info(
+                "ASR stream attempt %d/%d: backoff %.2fs before retry",
+                attempt + 1, attempts, delay,
+            )
+            await asyncio.sleep(delay)
 
     async def _transcribe_stream_once(
         self, opus_frames: List[bytes], *, realtime: bool = False
@@ -389,44 +428,106 @@ class DoubaoASR:
             for attempt in range(attempts):
                 surfaced_output = False
                 retry_response: Optional[ASRResponse] = None
+                logger.info(
+                    "ASR realtime attempt %d/%d starting (can_replay=%s)",
+                    attempt + 1, attempts, source.can_replay,
+                )
                 stream = self._transcribe_realtime_once(source.iter_from_start())
                 try:
                     async for resp in stream:
-                        if (
-                            resp.type == ResponseType.ERROR
-                            and not surfaced_output
-                            and attempt + 1 < attempts
-                            and is_transient_upstream_error(resp)
-                        ):
-                            retry_response = resp
-                            break
+                        if resp.type == ResponseType.ERROR:
+                            transient = is_transient_upstream_error(resp)
+                            logger.info(
+                                "ASR realtime attempt %d/%d: upstream ERROR transient=%s "
+                                "surfaced=%s status=%s msg=%s",
+                                attempt + 1, attempts, transient, surfaced_output,
+                                resp.status_code, resp.error_msg,
+                            )
+                            if (
+                                not surfaced_output
+                                and attempt + 1 < attempts
+                                and transient
+                            ):
+                                retry_response = resp
+                                logger.info(
+                                    "ASR realtime attempt %d/%d: retrying after transient ERROR",
+                                    attempt + 1, attempts,
+                                )
+                                break
+                            logger.info(
+                                "ASR realtime attempt %d/%d: not retrying "
+                                "(surfaced=%s, attempts_left=%d, transient=%s)",
+                                attempt + 1, attempts, surfaced_output,
+                                attempts - attempt - 1, transient,
+                            )
                         if resp.type not in _NON_SURFACED_RESPONSE_TYPES:
                             surfaced_output = True
                         yield resp
                 except ASRError as exc:
                     # 会话初始化（StartTask / StartSession）失败走异常路径，
                     # 同样纳入瞬时错误重试判定。
+                    transient = is_transient_asr_error(exc)
+                    logger.info(
+                        "ASR realtime attempt %d/%d: ASRError transient=%s surfaced=%s "
+                        "status=%s msg=%s",
+                        attempt + 1, attempts, transient, surfaced_output,
+                        (exc.response.status_code if exc.response else None), str(exc),
+                    )
                     if (
                         not surfaced_output
                         and attempt + 1 < attempts
-                        and is_transient_asr_error(exc)
+                        and transient
                     ):
                         retry_response = exc.response or ASRResponse(
                             type=ResponseType.ERROR, error_msg=str(exc)
                         )
+                        logger.info(
+                            "ASR realtime attempt %d/%d: retrying after transient ASRError",
+                            attempt + 1, attempts,
+                        )
                     else:
+                        logger.info(
+                            "ASR realtime attempt %d/%d: re-raising ASRError",
+                            attempt + 1, attempts,
+                        )
                         raise
                 finally:
                     await stream.aclose()
                 if retry_response is None:
+                    logger.info(
+                        "ASR realtime attempt %d/%d: no retry response, finishing",
+                        attempt + 1, attempts,
+                    )
                     return
                 if not source.can_replay:
                     # 瞬时错误可能在客户端还在说话（音频源未结束）时到达：
                     # 继续把剩余音频读入重放缓冲，等客户端 commit 后用完整 PCM 重试。
-                    if not await source.drain(timeout=self.config.retry_drain_timeout):
+                    logger.info(
+                        "ASR realtime attempt %d/%d: draining source for replay "
+                        "(timeout=%.2fs)",
+                        attempt + 1, attempts, self.config.retry_drain_timeout,
+                    )
+                    drained = await source.drain(timeout=self.config.retry_drain_timeout)
+                    logger.info(
+                        "ASR realtime attempt %d/%d: drain result=%s can_replay=%s "
+                        "overflowed=%s",
+                        attempt + 1, attempts, drained, source.can_replay,
+                        source.overflowed,
+                    )
+                    if not drained:
+                        logger.warning(
+                            "ASR realtime attempt %d/%d: giving up retry — "
+                            "source did not finish within drain timeout",
+                            attempt + 1, attempts,
+                        )
                         yield retry_response
                         return
-                await asyncio.sleep(self.config.retry_backoff * (attempt + 1))
+                delay = self.config.retry_backoff * (attempt + 1)
+                logger.info(
+                    "ASR realtime attempt %d/%d: backoff %.2fs before replay retry",
+                    attempt + 1, attempts, delay,
+                )
+                await asyncio.sleep(delay)
         finally:
             await source.aclose()
 

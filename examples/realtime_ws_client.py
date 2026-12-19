@@ -1,9 +1,10 @@
-"""Send a raw 16 kHz mono PCM16 file to the project WebSocket protocol."""
+"""Send a raw 16 kHz mono PCM16 file using OpenAI Realtime events."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 from pathlib import Path
 
@@ -22,37 +23,53 @@ async def run(args: argparse.Namespace) -> None:
 
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     async with connect(args.url, additional_headers=headers, max_size=2 * 1024 * 1024) as ws:
-        ready = json.loads(await ws.recv())
-        if ready.get("type") != "session.ready":
-            raise RuntimeError(f"Unexpected handshake event: {ready}")
-        print(f"Connected: {ready['session_id']} ({ready['audio']})")
+        created = json.loads(await ws.recv())
+        if created.get("type") != "session.created":
+            raise RuntimeError(f"Unexpected handshake event: {created}")
+        session_id = created["session"]["id"]
+        print(f"Connected: {session_id}")
+
+        greeting = json.loads(await ws.recv())
+        if greeting.get("type") != "conversation.created":
+            raise RuntimeError(f"Missing conversation.created: {greeting}")
 
         await ws.send(json.dumps({
-            "type": "session.configure",
-            "audio": {"format": "pcm_s16le", "sample_rate": 16000, "channels": 1},
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "modalities": ["text"],
+                "input_audio_format": "pcm16",
+                "input_audio_transcription": {"model": "doubao-asr"},
+                "turn_detection": None,
+            },
         }))
-        configured = json.loads(await ws.recv())
-        if configured.get("type") != "session.configured":
-            raise RuntimeError(f"Audio configuration rejected: {configured}")
+        updated = json.loads(await ws.recv())
+        if updated.get("type") != "session.updated":
+            raise RuntimeError(f"Session configuration rejected: {updated}")
 
         for offset in range(0, len(audio), chunk_bytes):
             chunk = audio[offset:offset + chunk_bytes]
             if chunk:
-                await ws.send(chunk)
+                await ws.send(json.dumps({
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(chunk).decode("ascii"),
+                }))
                 if args.realtime:
                     await asyncio.sleep(len(chunk) / (16_000 * 2))
 
-        await ws.send(json.dumps({"type": "audio.commit"}))
+        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
         while True:
             event = json.loads(await ws.recv())
             event_type = event.get("type")
-            if event_type == "transcription.partial":
-                print(f"partial: {event['text']}")
-            elif event_type == "transcription.final":
-                print(f"final: {event['text']}")
-            elif event_type == "transcription.error":
+            if event_type == "conversation.item.input_audio_transcription.delta":
+                print(f"delta: {event.get('delta')!r}")
+            elif event_type == "conversation.item.input_audio_transcription.completed":
+                print(f"completed: {event['transcript']}")
+            elif event_type == "input_audio_buffer.speech_started":
+                print("speech started")
+            elif event_type == "error":
                 raise RuntimeError(f"ASR failed: {event['error']}")
-            elif event_type == "audio.committed":
+            elif event_type == "conversation.item.done":
                 break
             else:
                 print(event)

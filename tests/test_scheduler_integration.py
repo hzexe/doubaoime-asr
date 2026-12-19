@@ -157,13 +157,14 @@ async def test_websocket_buffers_audio_while_waiting_and_processes_commit_after_
     task = asyncio.create_task(handle_realtime_asr(
         ws, lambda: engine, configured_api_key="", scheduler=scheduler
     ))
-    assert (await ws.next_event())["type"] == "session.ready"
+    assert (await ws.next_event())["type"] == "session.created"
+    assert (await ws.next_event())["type"] == "conversation.created"
 
     # More than the bounded in-memory queue capacity: the waiting worker must
     # spool chunks while the receive loop continues far enough to read commit.
     for _ in range(125):
         await ws.send_bytes(b"\x01\x00" * 320)
-    await ws.send_message({"type": "audio.commit"})
+    await ws.send_message({"type": "input_audio_buffer.commit"})
     await wait_for_queued(scheduler, 1)
     for _ in range(1000):
         if ws.inbound.empty():
@@ -173,9 +174,10 @@ async def test_websocket_buffers_audio_while_waiting_and_processes_commit_after_
     assert engine.calls == 0
 
     await scheduler.release()
-    events = await collect_until(ws, "audio.committed")
+    events = await collect_until(ws, "conversation.item.done")
     assert any(
-        event["type"] == "transcription.final" and event["text"] == "bytes:80000"
+        event["type"] == "conversation.item.input_audio_transcription.completed"
+        and event["transcript"] == "bytes:80000"
         for event in events
     )
     assert engine.byte_counts == [80000]
@@ -194,19 +196,20 @@ async def test_websocket_queue_full_reports_scheduler_error_and_drains_until_com
     task = asyncio.create_task(handle_realtime_asr(
         ws, lambda: engine, configured_api_key="", scheduler=scheduler
     ))
-    assert (await ws.next_event())["type"] == "session.ready"
+    assert (await ws.next_event())["type"] == "session.created"
+    assert (await ws.next_event())["type"] == "conversation.created"
 
     await ws.send_bytes(b"\x01\x00" * 320)
     error = await ws.next_event()
-    assert error["type"] == "transcription.error"
+    assert error["type"] == "error"
     assert error["error"]["source"] == "scheduler"
     assert "queue is full" in error["error"]["message"]
     assert engine.calls == 0
 
-    await ws.send_message({"type": "audio.commit"})
+    await ws.send_message({"type": "input_audio_buffer.commit"})
     await ws.send_message({"type": "session.close"})
-    closed = await ws.next_event()
-    assert closed["type"] == "session.closed"
+    closed_events = await collect_until(ws, "session.closed")
+    assert closed_events[-1]["type"] == "session.closed"
     await task
     await scheduler.release()
 
@@ -219,12 +222,13 @@ async def test_websocket_clear_cancels_waiting_scheduler_ticket():
     task = asyncio.create_task(handle_realtime_asr(
         ws, StreamEngine, configured_api_key="", scheduler=scheduler
     ))
-    assert (await ws.next_event())["type"] == "session.ready"
+    assert (await ws.next_event())["type"] == "session.created"
+    assert (await ws.next_event())["type"] == "conversation.created"
 
     await ws.send_bytes(b"\x01\x00" * 320)
     await wait_for_queued(scheduler, 1)
-    await ws.send_message({"type": "audio.clear"})
-    assert (await ws.next_event())["type"] == "audio.cleared"
+    await ws.send_message({"type": "input_audio_buffer.clear"})
+    assert (await ws.next_event())["type"] == "input_audio_buffer.cleared"
     snapshot = await scheduler.snapshot()
     assert snapshot["active"] == 1
     assert snapshot["queued"] == 0
@@ -243,17 +247,19 @@ async def test_websocket_queue_timeout_reports_scheduler_error_and_drains_until_
     task = asyncio.create_task(handle_realtime_asr(
         ws, lambda: engine, configured_api_key="", scheduler=scheduler
     ))
-    assert (await ws.next_event())["type"] == "session.ready"
+    assert (await ws.next_event())["type"] == "session.created"
+    assert (await ws.next_event())["type"] == "conversation.created"
 
     await ws.send_bytes(b"\x01\x00" * 320)
     error = await ws.next_event()
-    assert error["type"] == "transcription.error"
+    assert error["type"] == "error"
     assert error["error"]["source"] == "scheduler"
     assert "Timed out" in error["error"]["message"]
     assert engine.calls == 0
 
-    await ws.send_message({"type": "audio.commit"})
+    await ws.send_message({"type": "input_audio_buffer.commit"})
     await ws.send_message({"type": "session.close"})
-    assert (await ws.next_event())["type"] == "session.closed"
+    closed_events = await collect_until(ws, "session.closed")
+    assert closed_events[-1]["type"] == "session.closed"
     await task
     await scheduler.release()
